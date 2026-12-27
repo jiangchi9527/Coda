@@ -27,7 +27,7 @@
     <array>
         <dict>
             <key>UTTypeIdentifier</key>
-            <string>wow.caicai.coda.plugin</string>
+            <string>su.crayon.app.plugin</string>
             <key>UTTypeDescription</key>
             <string>Coda Plugin</string>
             <key>UTTypeConformsTo</key>
