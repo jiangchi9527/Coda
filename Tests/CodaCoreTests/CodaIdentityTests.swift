@@ -5,14 +5,14 @@ import Testing
 @Suite("Coda product isolation")
 struct CodaIdentityTests {
     @Test func releasesAndDevelopmentHaveSeparateNamespaces() {
-        #expect(CodaIdentity.namespace(for: "wow.caicai.coda") == "wow.caicai.coda")
-        #expect(CodaIdentity.namespace(for: "wow.caicai.coda.dev") == "wow.caicai.coda.dev")
-        #expect(CodaIdentity.namespace(for: "sb.moe.kumone.dev") == "wow.caicai.coda")
-        #expect(CodaIdentity.namespace(for: nil) == "wow.caicai.coda")
+        #expect(CodaIdentity.namespace(for: "su.crayon.app") == "su.crayon.app")
+        #expect(CodaIdentity.namespace(for: "su.crayon.app.dev") == "su.crayon.app.dev")
+        #expect(CodaIdentity.namespace(for: "wow.caicai.coda") == "su.crayon.app")
+        #expect(CodaIdentity.namespace(for: nil) == "su.crayon.app")
         // Development builds on every device share one sync folder.
-        #expect(CodaIdentity.syncDirectoryName(for: "wow.caicai.coda.dev") == "Coda Dev")
-        #expect(CodaIdentity.syncDirectoryName(for: "wow.caicai.coda.dev2") == "Coda Dev")
-        #expect(CodaIdentity.syncDirectoryName(for: "wow.caicai.coda") == "Coda")
+        #expect(CodaIdentity.syncDirectoryName(for: "su.crayon.app.dev") == "Crayon Dev")
+        #expect(CodaIdentity.syncDirectoryName(for: "su.crayon.app.dev2") == "Crayon Dev")
+        #expect(CodaIdentity.syncDirectoryName(for: "su.crayon.app") == "Crayon")
         #expect(CodaPaths.applicationSupport.lastPathComponent == CodaIdentity.namespace)
         #expect(CodaPaths.imageCache.path.contains(CodaIdentity.namespace + "/images"))
     }
