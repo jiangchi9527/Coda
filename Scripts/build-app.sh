@@ -54,7 +54,7 @@ build_slice() { # [triple] — prints nothing; sets SLICE_BIN_PATH
   local triple_flags=()
   [ -n "${1:-}" ] && triple_flags=(--triple "$1")
   swift build -c "$CONF" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
-    ${triple_flags[@]+"${triple_flags[@]}"} --product "$APP_NAME"
+    ${triple_flags[@]+"${triple_flags[@]}"} --product Coda
   SLICE_BIN_PATH="$(swift build -c "$CONF" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
     ${triple_flags[@]+"${triple_flags[@]}"} --show-bin-path)"
 }
@@ -63,7 +63,7 @@ SLICE_BINARIES=()
 if [ -n "${ARCHES:-}" ]; then
   for arch in $ARCHES; do
     build_slice "$arch-apple-macosx"
-    SLICE_BINARIES+=("$SLICE_BIN_PATH/$APP_NAME")
+    SLICE_BINARIES+=("$SLICE_BIN_PATH/Coda")
     # Resources below use the first slice's tree;
     # every slice carries the same resources.
     BIN_PATH="${BIN_PATH:-$SLICE_BIN_PATH}"
@@ -71,7 +71,7 @@ if [ -n "${ARCHES:-}" ]; then
 else
   build_slice ""
   BIN_PATH="$SLICE_BIN_PATH"
-  SLICE_BINARIES+=("$BIN_PATH/$APP_NAME")
+  SLICE_BINARIES+=("$BIN_PATH/Coda")
 fi
 
 rm -rf "$BUILD_DIR"
@@ -177,7 +177,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <key>UTExportedTypeDeclarations</key>
     <array>
         <dict>
-            <key>UTTypeIdentifier</key><string>wow.caicai.coda.plugin</string>
+            <key>UTTypeIdentifier</key><string>su.crayon.app.plugin</string>
             <key>UTTypeDescription</key><string>Coda Plugin</string>
             <key>UTTypeConformsTo</key>
             <array>
