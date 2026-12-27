@@ -3,12 +3,12 @@ import UniformTypeIdentifiers
 
 extension UTType {
     /// A `.codaplugin` package (a zip archive), declared in Info.plist as
-    /// `wow.caicai.coda.plugin`. Looked up by extension: until Launch Services
+    /// `su.crayon.app.plugin`. Looked up by extension: until Launch Services
     /// registers the declaration this is the same dynamic type the system gives
     /// the file, so the picker accepts it either way. (A type made with
     /// `conformingTo:` is a different dynamic type and greys the file out.)
     static var codaPlugin: UTType {
-        UTType("wow.caicai.coda.plugin") ?? UTType(filenameExtension: "codaplugin") ?? .zip
+        UTType("su.crayon.app.plugin") ?? UTType(filenameExtension: "codaplugin") ?? .zip
     }
 }
 
