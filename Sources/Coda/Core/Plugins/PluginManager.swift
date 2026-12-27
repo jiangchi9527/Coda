@@ -174,6 +174,15 @@ final class PluginManager: ObservableObject {
     private static let awaitingKey = "plugins.awaitingApproval"
     private static let trustsSyncedKey = "plugins.trustsSynced"
     private static let startingKey = "plugins.startingPlugin"
+    private static let seededIndexKey = "plugins.seededDefaultIndex.v1"
+    /// Personal build: pre-add one community index so the Bilibili, QQ and
+    /// NetEase plugins are one tap away. Only the index address is seeded;
+    /// installing and enabling a plugin still go through the usual
+    /// confirmation sheet. Removing the index is permanent (seeded once).
+    private static let defaultIndexAddresses = [
+        "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+        "https://coda-plugins-bot.2849846457.workers.dev/index.json",
+    ]
 
     private struct Registry: Codable {
         var plugins: [InstalledPlugin] = []
@@ -193,6 +202,7 @@ final class PluginManager: ObservableObject {
         let task = Task { @MainActor in
             PluginInterface.shared.install()
             load()
+            Task { await seedDefaultIndexIfNeeded() }
             #if DEBUG
             loadDevelopmentPlugins()
             #endif
@@ -210,6 +220,33 @@ final class PluginManager: ObservableObject {
         }
         bootstrapTask = task
         await task.value
+    }
+
+    /// Seeds the personal build's default plugin index once. Offline first
+    /// launch leaves the flag unset and retries next launch.
+    private func seedDefaultIndexIfNeeded() async {
+        guard !UserDefaults.standard.bool(forKey: Self.seededIndexKey) else { return }
+        if indexes.contains(where: { Self.defaultIndexAddresses.contains($0.url) }) {
+            UserDefaults.standard.set(true, forKey: Self.seededIndexKey)
+            return
+        }
+        for address in Self.defaultIndexAddresses {
+            do {
+                try await addIndex(address)
+                // A reachable but empty index is not a success: drop it and
+                // fall through to the mirror instead of seeding forever.
+                guard indexes.contains(where: { $0.url == address && !$0.entries.isEmpty }) else {
+                    indexes.removeAll { $0.url == address }
+                    save()
+                    continue
+                }
+                UserDefaults.standard.set(true, forKey: Self.seededIndexKey)
+                RunLog.info(.plugin, "已预置插件源：\(address)")
+                return
+            } catch {
+                RunLog.warning(.plugin, "预置插件源失败：\(address)（\(error.localizedDescription)）")
+            }
+        }
     }
 
     private func load() {
@@ -632,6 +669,10 @@ final class PluginManager: ObservableObject {
     }
 
     func removeIndex(_ url: String, synced: Bool = false) {
+        // Removing the seeded index (here or via sync) is permanent.
+        if Self.defaultIndexAddresses.contains(url) {
+            UserDefaults.standard.set(true, forKey: Self.seededIndexKey)
+        }
         if !synced { SyncService.shared.recordRemoval(SyncedPlugin.indexID(url), from: .plugins) }
         indexes.removeAll { $0.url == url }
         save()
