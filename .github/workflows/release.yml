@@ -32,6 +32,11 @@ jobs:
           xcodebuild -version
           swift --version
 
+      # Personal build: ci.yml only runs on PRs / manual dispatch, so gate
+      # the tag release on the same test suite before packaging anything.
+      - name: Test
+        run: swift test
+
       - name: Validate Coda release credentials
         env:
           CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12 }}
@@ -189,13 +194,13 @@ jobs:
           APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
           mkdir -p "$RUNNER_TEMP/payload/Payload"
           cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
-          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/$APP_NAME-iOS-$VERSION.ipa" Payload)
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/Crayon-iOS-$VERSION.ipa" Payload)
           ls -la dist/
 
       - name: Generate AltStore source
         run: |
           bash Scripts/altstore-source.sh "$VERSION" \
-            "dist/$APP_NAME-iOS-$VERSION.ipa" "$RUNNER_TEMP/notes.md" \
+            "dist/Crayon-iOS-$VERSION.ipa" "$RUNNER_TEMP/notes.md" \
             > dist/altstore.json
           cat dist/altstore.json
 
@@ -203,7 +208,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ASSETS=("dist/$APP_NAME-$VERSION.zip" "dist/$APP_NAME-iOS-$VERSION.ipa" dist/altstore.json)
+          ASSETS=("dist/$APP_NAME-$VERSION.zip" "dist/Crayon-iOS-$VERSION.ipa" dist/altstore.json)
           [ -f dist/appcast.xml ] && ASSETS+=(dist/appcast.xml)
           # Re-tagging a version replaces its earlier release instead of failing.
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
