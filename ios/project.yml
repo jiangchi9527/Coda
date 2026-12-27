@@ -43,9 +43,9 @@ targets:
         ENABLE_PREVIEWS: YES
       configs:
         Debug:
-          DEVELOPMENT_TEAM: 9ZGVJ862WJ
+          DEVELOPMENT_TEAM: ""
         Release:
-          DEVELOPMENT_TEAM: M2DXV97G43
+          DEVELOPMENT_TEAM: ""
   CodaIOSCoreTests:
     type: bundle.unit-test
     platform: iOS
