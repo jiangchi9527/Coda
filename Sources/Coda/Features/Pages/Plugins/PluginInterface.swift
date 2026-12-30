@@ -178,7 +178,7 @@ final class PluginWebSession: NSObject, ObservableObject, Identifiable, WKNaviga
             }.map { cookie in
                 ["name": cookie.name, "value": cookie.value, "domain": cookie.domain, "path": cookie.path]
             }
-            Task { @MainActor in self?.finish(.success(PluginWebSessionResult(url: url, cookies: list))) }
+            Task { @MainActor in self.finish(.success(PluginWebSessionResult(url: url, cookies: list))) }
         }
     }
 
