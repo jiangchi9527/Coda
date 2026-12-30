@@ -134,8 +134,20 @@ final class PluginRuntime: @unchecked Sendable {
 
     private let queue: DispatchQueue
     private let session: URLSession
+    /// Fetches get a short resource timeout; only uploads may run long.
+    private let fetchSession: URLSession
     private var context: JSContext?
     private var calls: [Int: (Result<JSONValue, PluginError>) -> Void] = [:]
+    private let callsLock = NSLock()
+    /// The JS queue stopped answering (a synchronous loop the host cannot
+    /// interrupt): no new calls are queued onto it (audit B-04).
+    private(set) var isStuck = false
+    var onStuck: (@Sendable () -> Void)?
+    private var liveTimers: Set<Int> = []
+    private let netGate = AsyncGate(limit: 8)
+    private var logWindowStart = Date.distantPast
+    private var logCount = 0
+    private var lastToast = Date.distantPast
     private var nextCall = 1
     private let registrationsLock = OSAllocatedUnfairLock<[String: PluginSourceRegistration]>(initialState: [:])
     private var files: [String: URL] = [:]
@@ -160,9 +172,18 @@ final class PluginRuntime: @unchecked Sendable {
         configuration.timeoutIntervalForResource = Self.uploadTimeout
         if let protocolClasses { configuration.protocolClasses = protocolClasses }
         session = URLSession(configuration: configuration)
+        let fetchConfiguration = URLSessionConfiguration.ephemeral
+        fetchConfiguration.httpCookieStorage = nil
+        fetchConfiguration.httpShouldSetCookies = false
+        fetchConfiguration.httpCookieAcceptPolicy = .never
+        fetchConfiguration.urlCache = nil
+        fetchConfiguration.timeoutIntervalForRequest = 20
+        fetchConfiguration.timeoutIntervalForResource = 120
+        if let protocolClasses { fetchConfiguration.protocolClasses = protocolClasses }
+        fetchSession = URLSession(configuration: fetchConfiguration)
     }
 
-    deinit { session.invalidateAndCancel() }
+    deinit { session.invalidateAndCancel(); fetchSession.invalidateAndCancel() }
 
     var sourceRegistrations: [String: PluginSourceRegistration] { registrationsLock.withLock { $0 } }
 
@@ -212,12 +233,21 @@ final class PluginRuntime: @unchecked Sendable {
 
     /// Runs the plugin's clean-up and releases the context.
     func stop() {
+        if isStuck {
+            // Queueing deactivate behind a synchronous loop would only
+            // pile up; abandon the context (the spinning thread keeps it
+            // alive) and settle callers now.
+            isClosed = true
+            let pending = callsLock.withLock { let all = calls; calls.removeAll(); return all }
+            for (_, finish) in pending { finish(.failure(.notRunning)) }
+            context = nil
+            return
+        }
         queue.async { [self] in
             guard !isClosed else { return }
             if let context { context.objectForKeyedSubscript("__coda_deactivate__")?.call(withArguments: []) }
             isClosed = true
-            let pending = calls
-            calls.removeAll()
+            let pending = callsLock.withLock { let all = calls; calls.removeAll(); return all }
             for (_, finish) in pending { finish(.failure(.notRunning)) }
             context = nil
             for url in files.values { url.stopAccessingSecurityScopedResource() }
@@ -236,6 +266,9 @@ final class PluginRuntime: @unchecked Sendable {
     func invoke(source: String, capability: String, member: String, _ arguments: [JSONValue] = [],
                 timeout: TimeInterval? = nil) async throws -> JSONValue {
         let argumentsJSON = String(decoding: (try? JSONEncoder().encode(arguments)) ?? Data("[]".utf8), as: UTF8.self)
+        guard !isStuck else {
+            throw PluginError.host("stuck", String(localized: "插件无响应（可能陷入死循环），已停用；请在插件页手动重启或卸载"))
+        }
         return try await run(timeout: timeout ?? Self.callTimeout) { [self] id in
             guard let context, !isClosed else { throw PluginError.notRunning }
             context.objectForKeyedSubscript("__coda_invoke__")?.call(withArguments: [id, source, capability, member, argumentsJSON])
@@ -250,6 +283,8 @@ final class PluginRuntime: @unchecked Sendable {
     }
 
     /// Starts a call on the queue and waits for the plugin to settle it.
+    /// The timeout runs off the plugin queue: a synchronous loop occupies
+    /// that queue, and a timeout queued behind it could never fire (B-04).
     private func run(timeout: TimeInterval, _ start: @escaping (Int) throws -> Void) async throws -> JSONValue {
         let box = CallBox()
         return try await withTaskCancellationHandler {
@@ -258,25 +293,38 @@ final class PluginRuntime: @unchecked Sendable {
                     let id = nextCall
                     nextCall += 1
                     box.id = id
-                    calls[id] = { result in continuation.resume(with: result.mapError { $0 as Error }) }
+                    callsLock.withLock {
+                        calls[id] = { result in continuation.resume(with: result.mapError { $0 as Error }) }
+                    }
                     do { try start(id) } catch {
                         finish(id, .failure(error as? PluginError ?? .host("script", error.localizedDescription)))
                         return
                     }
-                    queue.asyncAfter(deadline: .now() + timeout) { [weak self] in self?.finish(id, .failure(.timedOut)) }
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
+                        guard let self, self.callsLock.withLock({ self.calls[id] != nil }) else { return }
+                        self.finish(id, .failure(.timedOut))
+                        // Was the queue merely waiting on a promise, or is
+                        // JS spinning? Probe it; no answer means stuck.
+                        let probe = CallBox()
+                        self.queue.async { probe.id = 1 }
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in
+                            guard let self, probe.id == nil, !self.isStuck else { return }
+                            self.isStuck = true
+                            Self.log.error("plugin=\(self.manifest.id, privacy: .public) stuck in synchronous JS; refusing further calls")
+                            self.onStuck?()
+                        }
+                    }
                 }
             }
         } onCancel: {
-            queue.async { [weak self] in
-                if let id = box.id { self?.finish(id, .failure(.host("cancelled", "cancelled"))) }
-            }
+            if let id = box.id { finish(id, .failure(.host("cancelled", "cancelled"))) }
         }
     }
 
     private final class CallBox: @unchecked Sendable { var id: Int? }
 
     private func finish(_ id: Int, _ result: Result<JSONValue, PluginError>) {
-        calls.removeValue(forKey: id)?(result)
+        callsLock.withLock { calls.removeValue(forKey: id) }?(result)
     }
 
     private func takeException(_ context: JSContext) -> String? {
@@ -287,6 +335,13 @@ final class PluginRuntime: @unchecked Sendable {
     }
 
     private func record(_ level: String, _ message: String) {
+        // Log flooding is a cheap way to burn CPU/disk (B-04): cap the
+        // rate, truncate the line.
+        let now = Date()
+        if now.timeIntervalSince(logWindowStart) > 60 { logWindowStart = now; logCount = 0 }
+        logCount += 1
+        guard logCount <= 120 else { return }
+        let message = String(message.prefix(2000))
         let id = manifest.id
         switch level {
         case "error": Self.log.error("plugin=\(id, privacy: .public) \(message, privacy: .public)")
@@ -330,7 +385,7 @@ final class PluginRuntime: @unchecked Sendable {
             guard let self else { return }
             if ok {
                 let text = value.toString() ?? "null"
-                guard let callback = self.calls.removeValue(forKey: id) else { return }
+                guard let callback = self.callsLock.withLock({ self.calls.removeValue(forKey: id) }) else { return }
                 DispatchQueue.global(qos: .userInitiated).async {
                     let decoded = (try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))) ?? .null
                     callback(.success(decoded))
@@ -415,8 +470,13 @@ final class PluginRuntime: @unchecked Sendable {
         case "timer":
             let id = Int(arg(0)?.toInt32() ?? 0)
             let delay = max(0, min(arg(1)?.toDouble() ?? 0, 24 * 3600 * 1000))
+            guard liveTimers.count < 256 || liveTimers.contains(id) else {
+                throw HostFailure("resource-limit", "Too many timers")
+            }
+            liveTimers.insert(id)
             queue.asyncAfter(deadline: .now() + .milliseconds(Int(delay))) { [weak self] in
                 guard let self, let context = self.context, !self.isClosed else { return }
+                self.liveTimers.remove(id)
                 context.objectForKeyedSubscript("__coda_timer__")?.call(withArguments: [id])
             }
             return JSValue(undefinedIn: context)
@@ -477,8 +537,12 @@ final class PluginRuntime: @unchecked Sendable {
             var data = Data()
             let list = arg(0)
             let count = Int(list?.objectForKeyedSubscript("length")?.toInt32() ?? 0)
+            guard count <= 1024 else { throw HostFailure("invalid-argument", "concat needs bytes") }
             for index in 0..<count {
                 guard let item = list?.atIndex(index), let part = JSBytes.data(item) else { throw HostFailure("invalid-argument", "concat needs bytes") }
+                guard data.count + part.count <= 64 * 1024 * 1024 else {
+                    throw HostFailure("resource-limit", "concat result too large")
+                }
                 data.append(part)
             }
             return out(data)
@@ -543,9 +607,31 @@ final class PluginRuntime: @unchecked Sendable {
             try requirePermission("net")
             guard let cookie = arg(0)?.toDictionary() as? [String: Any], let name = cookie["name"] as? String,
                   let domain = cookie["domain"] as? String else { throw HostFailure("invalid-argument", "cookie needs name and domain") }
-            let expires = (cookie["expires"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
-            cookies.set(name: name, value: cookie["value"].map { "\($0)" } ?? "", domain: domain,
-                        path: cookie["path"] as? String ?? "/", expires: expires)
+            // A jar entry for a host the plugin may not reach is either
+            // useless or a plant for a later permission change; refuse it.
+            // The domain may not be broader than a registrable domain of
+            // an allowed host (`com` under `*.example.com` is refused).
+            let bareDomain = (domain.hasPrefix(".") ? String(domain.dropFirst()) : domain).lowercased()
+            let reachable = PluginCookieJar.isValidDomain(bareDomain)
+                && (manifest.allows(host: bareDomain) || (manifest.hosts ?? []).contains { pattern in
+                    let lowered = pattern.lowercased()
+                    let base = lowered.hasPrefix("*.") ? String(lowered.dropFirst(2)) : lowered
+                    return base == bareDomain || base.hasSuffix("." + bareDomain)
+                })
+            guard reachable else { throw HostFailure("permission-denied", "Cookie domain \(domain) is not listed in plugin.json hosts") }
+            guard cookie["value"] == nil || cookie["value"] is String else {
+                throw HostFailure("invalid-argument", "cookie value must be a string")
+            }
+            var expires: Date?
+            if let milliseconds = cookie["expires"] as? Double {
+                guard milliseconds.isFinite else { throw HostFailure("invalid-argument", "cookie expires") }
+                let clamped = min(max(milliseconds / 1000, 0), 4102444800)  // 2100-01-01
+                expires = Date(timeIntervalSince1970: clamped)
+            }
+            let stored = cookies.set(name: name, value: cookie["value"] as? String ?? "", domain: domain,
+                                     path: cookie["path"] as? String ?? "/", expires: expires,
+                                     secure: cookie["secure"] as? Bool ?? false)
+            guard stored else { throw HostFailure("invalid-argument", "cookie was refused") }
             return JSValue(undefinedIn: context)
         case "cookies.remove":
             try requirePermission("net")
@@ -563,7 +649,10 @@ final class PluginRuntime: @unchecked Sendable {
         case "storage.set":
             try requirePermission("storage")
             let key = string(0) ?? ""
-            guard !key.hasPrefix("__coda.") else { throw HostFailure("invalid-argument", "reserved key") }
+            guard !key.hasPrefix("__coda."), key.count <= 256,
+                  (string(1)?.utf8.count ?? 0) <= PluginStorage.limit else {
+                throw HostFailure("invalid-argument", "reserved or oversized key/value")
+            }
             let stored = string(1).flatMap { try? JSONDecoder().decode(JSONValue.self, from: Data($0.utf8)) }
             do { try storage.set(key, stored) } catch { throw HostFailure("storage-full", error.localizedDescription) }
             return JSValue(undefinedIn: context)
@@ -580,7 +669,9 @@ final class PluginRuntime: @unchecked Sendable {
         case "secrets.legacy":
             do { return value(try secrets.legacy(string(0) ?? "")) } catch { throw HostFailure("secrets", error.localizedDescription) }
         case "ui.toast":
-            let text = string(0) ?? ""
+            guard Date().timeIntervalSince(lastToast) > 2 else { return JSValue(undefinedIn: context) }
+            lastToast = Date()
+            let text = String((string(0) ?? "").prefix(200))
             let manifest = manifest
             Task { @MainActor in PluginServices.interface?.toast(text, plugin: manifest) }
             return JSValue(undefinedIn: context)
@@ -614,12 +705,18 @@ final class PluginRuntime: @unchecked Sendable {
                 try requirePermission("net")
                 let request = try netRequest(args.first)
                 let body: Data? = args.count > 1 && !args[1].isNull && !args[1].isUndefined ? JSBytes.data(args[1]) : nil
+                guard (body?.count ?? 0) <= 16 * 1024 * 1024 else {
+                    throw HostFailure("resource-limit", "Request body too large")
+                }
                 let options = args.first?.toDictionary() as? [String: Any] ?? [:]
-                let redirect = RedirectControl.Mode(rawValue: options["redirect"] as? String ?? "") ?? .follow
+                let redirect = RedirectMode(rawValue: options["redirect"] as? String ?? "") ?? .follow
                 let useCookies = options["cookies"] as? Bool ?? true
                 Task { [weak self] in
                     guard let self else { return }
-                    settle(await self.perform(request, body: body, redirect: redirect, cookies: useCookies))
+                    await self.netGate.acquire()
+                    let result = await self.perform(request, body: body, redirect: redirect, cookies: useCookies)
+                    self.netGate.release()
+                    settle(result)
                 }
             case "net.upload":
                 try requirePermission("net")
@@ -634,7 +731,10 @@ final class PluginRuntime: @unchecked Sendable {
                 let useCookies = options["cookies"] as? Bool ?? true
                 Task { [weak self] in
                     guard let self else { return }
-                    settle(await self.upload(request, file: file, offset: offset, length: length, cookies: useCookies, progressID: id))
+                    await self.netGate.acquire()
+                    let result = await self.upload(request, file: file, offset: offset, length: length, cookies: useCookies, progressID: id)
+                    self.netGate.release()
+                    settle(result)
                 }
             case "files.pick":
                 try requirePermission("files.pick")
@@ -681,22 +781,55 @@ final class PluginRuntime: @unchecked Sendable {
             case "ui.webSession":
                 try requirePermission("ui.web")
                 let options = args.first?.toDictionary() as? [String: Any] ?? [:]
-                guard let address = options["url"] as? String, let url = URL(string: address), url.scheme?.hasPrefix("http") == true else {
-                    throw HostFailure("invalid-argument", "openWebSession needs an http(s) url")
+                // Same discipline as openPage: https, and only hosts the
+                // user confirmed (audit A-11/B-14).
+                guard let address = options["url"] as? String, let url = URL(string: address),
+                      url.scheme == "https", let host = url.host, manifest.allows(host: host),
+                      !NetworkAddressGuard.isPrivateHost(host) else {
+                    throw HostFailure("permission-denied", "openWebSession needs an https url on a declared host")
+                }
+                if let agent = options["userAgent"] as? String,
+                   !StreamHeaders.isValidField(name: "User-Agent", value: agent) {
+                    throw HostFailure("invalid-argument", "Invalid userAgent")
                 }
                 let finish = options["finish"] as? [String: Any] ?? options["finishWhen"] as? [String: Any] ?? [:]
                 func list(_ value: Any?) -> [String] { (value as? [String]) ?? (value as? String).map { [$0] } ?? [] }
+                for prefix in list(finish["urlPrefix"]) {
+                    guard let finishURL = URL(string: prefix), finishURL.scheme == "https",
+                          let finishHost = finishURL.host, manifest.allows(host: finishHost) else {
+                        throw HostFailure("permission-denied", "finish urlPrefix is not on a declared host")
+                    }
+                }
+                let presetCookies = (options["cookies"] as? [[String: Any]] ?? []).map { $0.mapValues { "\($0)" } }
+                for cookie in presetCookies {
+                    let domain = (cookie["domain"] ?? "").lowercased()
+                    let bare = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+                    guard PluginCookieJar.isValidDomain(bare),
+                          manifest.allows(host: bare)
+                            || (manifest.hosts ?? []).contains(where: {
+                                let base = $0.lowercased().hasPrefix("*.") ? String($0.lowercased().dropFirst(2)) : $0.lowercased()
+                                return base == bare || base.hasSuffix("." + bare)
+                            }) else {
+                        throw HostFailure("permission-denied", "Preset cookie domain is not declared")
+                    }
+                }
                 let request = PluginWebSessionRequest(
                     url: url, userAgent: options["userAgent"] as? String, title: options["title"] as? String,
                     finishCookies: list(finish["cookie"]), finishURLPrefixes: list(finish["urlPrefix"]),
-                    cookies: (options["cookies"] as? [[String: Any]] ?? []).map { $0.mapValues { "\($0)" } },
+                    cookies: presetCookies,
                     finishButton: finish["button"] as? String)
                 let manifest = manifest
                 Task { @MainActor in
                     guard let services = PluginServices.interface else { settle(.failure(.host("unsupported", "No web view"))); return }
                     do {
                         let result = try await services.openWebSession(request, plugin: manifest)
-                        settle(.success(["url": result.url, "cookies": result.cookies]))
+                        // Only cookies for declared hosts come back.
+                        let filtered = result.cookies.filter { cookie in
+                            let domain = (cookie["domain"] ?? "").lowercased()
+                            let bare = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+                            return manifest.allows(host: bare)
+                        }
+                        settle(.success(["url": result.url, "cookies": filtered]))
                     } catch { settle(.failure(.host("cancelled", error.localizedDescription))) }
                 }
             case "ui.openPage":
@@ -747,8 +880,9 @@ final class PluginRuntime: @unchecked Sendable {
                     } catch { settle(.failure(Self.pluginError(error))) }
                 }
             case "ui.openExternal":
+                try requirePermission("ui.web")
                 guard let address = args.first?.toString(), let url = URL(string: address),
-                      ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { throw HostFailure("invalid-argument", "bad url") }
+                      NetworkAddressGuard.isPublicHTTP(url) else { throw HostFailure("invalid-argument", "bad url") }
                 Task { @MainActor in
                     PluginServices.interface?.openExternal(url)
                     settle(.success(NSNull()))
@@ -775,10 +909,15 @@ final class PluginRuntime: @unchecked Sendable {
 
     /// A JavaScript file of the plugin's own package.
     private func packageScript(_ path: String) throws -> String {
-        guard !path.isEmpty, !path.hasPrefix("/"), path.hasSuffix(".js"), !path.split(separator: "/").contains("..") else {
+        guard !path.isEmpty, !path.hasPrefix("/"), path.hasSuffix(".js"),
+              !path.split(separator: "/").contains(where: { $0 == ".." || $0.hasPrefix(".") }) else {
             throw HostFailure("invalid-argument", "Bad script path")
         }
-        guard let text = try? String(contentsOf: directory.appendingPathComponent(path), encoding: .utf8) else {
+        let target = directory.appendingPathComponent(path).standardizedFileURL
+        guard target.path.hasPrefix(directory.standardizedFileURL.path + "/") else {
+            throw HostFailure("invalid-argument", "Bad script path")
+        }
+        guard let text = try? String(contentsOf: target, encoding: .utf8) else {
             throw HostFailure("invalid-argument", "No script \(path) in the package")
         }
         return text
@@ -811,54 +950,100 @@ final class PluginRuntime: @unchecked Sendable {
     private func netRequest(_ options: JSValue?) throws -> URLRequest {
         let options = options?.toDictionary() as? [String: Any] ?? [:]
         guard let address = options["url"] as? String, let url = LXScriptRuntime.url(address),
-              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), let host = url.host else {
-            throw HostFailure("invalid-argument", "Invalid URL")
+              manifest.allows(url: url), let host = url.host else {
+            throw HostFailure("permission-denied", "URL is not an allowed http(s) address on a declared host")
         }
-        guard manifest.allows(host: host) else {
-            throw HostFailure("permission-denied", "Host \(host) is not listed in plugin.json hosts")
-        }
+        _ = host
         var request = URLRequest(url: url)
-        request.httpMethod = (options["method"] as? String ?? "GET").uppercased()
+        let method = (options["method"] as? String ?? "GET").uppercased()
+        guard method.count <= 16,
+              method.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "-" }) else {
+            throw HostFailure("invalid-argument", "Invalid method")
+        }
+        request.httpMethod = method
         if let timeout = (options["timeout"] as? NSNumber)?.doubleValue, timeout > 0 { request.timeoutInterval = min(timeout / 1000, 120) }
-        request.setValue((options["userAgent"] as? String) ?? Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
-        for (field, value) in options["headers"] as? [String: Any] ?? [:] {
-            request.setValue("\(value)", forHTTPHeaderField: field)
+        let agent = (options["userAgent"] as? String) ?? Self.defaultUserAgent
+        guard StreamHeaders.isValidField(name: "User-Agent", value: agent) else {
+            throw HostFailure("invalid-argument", "Invalid userAgent")
+        }
+        request.setValue(agent, forHTTPHeaderField: "User-Agent")
+        let rawHeaders = options["headers"] as? [String: Any] ?? [:]
+        guard rawHeaders.count <= 64 else { throw HostFailure("invalid-argument", "Too many headers") }
+        var totalBytes = 0
+        var seen = Set<String>()
+        // Framing/hop-by-hop headers belong to the host stack (A-08);
+        // duplicate spellings resolve deterministically (A-15).
+        let framing: Set<String> = ["host", "connection", "content-length", "transfer-encoding"]
+        for (field, value) in rawHeaders.sorted(by: { ($0.key.lowercased(), $0.key) < ($1.key.lowercased(), $1.key) }) {
+            let lower = field.lowercased().trimmingCharacters(in: .whitespaces)
+            if framing.contains(lower) { continue }
+            guard seen.insert(lower).inserted else { continue }
+            let text = "\(value)"
+            totalBytes += field.count + text.count
+            guard totalBytes <= 32 * 1024 else { throw HostFailure("invalid-argument", "Headers too large") }
+            guard text.isEmpty ? StreamHeaders.isValidField(name: field, value: "x")
+                               : StreamHeaders.isValidField(name: field, value: text) else {
+                throw HostFailure("invalid-argument", "Invalid header \(field)")
+            }
+            request.setValue(text, forHTTPHeaderField: field)
         }
         return request
     }
 
-    private final class RedirectControl: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        enum Mode: String { case follow, manual, error }
-        let mode: Mode
-        let allows: (URL) -> Bool
-        var redirected = false
-        /// A redirect met in `error` mode, which fails the request.
-        var refused = false
-        init(mode: Mode, allows: @escaping (URL) -> Bool) {
-            self.mode = mode
-            self.allows = allows
-        }
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest) async -> URLRequest? {
-            if mode == .error { refused = true }
-            guard mode == .follow, let url = request.url, allows(url) else { return nil }
-            redirected = true
-            return request
+    /// Redirect policy for plugin requests (audit A-01/A-05/B-06): the
+    /// target must stay on declared hosts with an allowed scheme/port, an
+    /// https→http downgrade is refused, credential-shaped headers never
+    /// ride to another host, and the jar supplies the target's own
+    /// cookies (intermediate answers are stored first).
+    private func redirectHandler(mode: RedirectMode, useCookies: Bool,
+                                 refused: RefusedBox) -> BoundedNetworking.RedirectHandler {
+        let manifest = manifest
+        let jar = useCookies ? cookies : nil
+        return { response, request in
+            if mode == .error { refused.value = true }
+            guard mode == .follow, let url = request.url, manifest.allows(url: url) else { return nil }
+            if response.url?.scheme?.lowercased() == "https", url.scheme?.lowercased() == "http" {
+                return nil
+            }
+            if let jar, let from = response.url { jar.store(from: response, url: from) }
+            var next = request
+            if response.url?.host?.lowercased() != url.host?.lowercased() {
+                for field in Array(next.allHTTPHeaderFields?.keys ?? [:].keys)
+                where StreamHeaders.isCredentialField(field) {
+                    next.setValue(nil, forHTTPHeaderField: field)
+                }
+            }
+            if let jar {
+                // Recompute from the jar for every hop so rotations and
+                // deletions in intermediate answers take effect (A-13);
+                // the explicit header was learned into the jar already.
+                next.setValue(jar.header(for: url), forHTTPHeaderField: "Cookie")
+            }
+            return next
         }
     }
 
-    private func perform(_ request: URLRequest, body: Data?, redirect: RedirectControl.Mode, cookies useCookies: Bool) async -> Result<Any, PluginError> {
+    enum RedirectMode: String { case follow, manual, error }
+    final class RefusedBox: @unchecked Sendable { var value = false }
+
+    private func perform(_ request: URLRequest, body: Data?, redirect: RedirectMode, cookies useCookies: Bool) async -> Result<Any, PluginError> {
         var request = request
         if let body { request.httpBody = body }
-        if useCookies, let url = request.url, request.value(forHTTPHeaderField: "Cookie") == nil, let header = cookies.header(for: url) {
-            request.setValue(header, forHTTPHeaderField: "Cookie")
+        if useCookies, let url = request.url {
+            let explicit = request.value(forHTTPHeaderField: "Cookie")
+            cookies.learn(explicit: explicit, for: url)
+            if let header = cookies.mergedHeader(for: url, explicit: explicit) {
+                request.setValue(header, forHTTPHeaderField: "Cookie")
+            }
         }
-        let manifest = manifest
-        let control = RedirectControl(mode: redirect) { url in url.host.map(manifest.allows(host:)) ?? false }
+        let refused = RefusedBox()
         do {
-            let (data, received) = try await session.data(for: request, delegate: control)
-            if control.refused { return .failure(.host("network", "Unexpected redirect")) }
-            return .success(response(from: received, data: data, request: request, useCookies: useCookies, redirected: control.redirected))
+            let (data, received) = try await BoundedNetworking.data(
+                session: fetchSession, request: request, limit: 16 * 1024 * 1024,
+                redirect: redirectHandler(mode: redirect, useCookies: useCookies, refused: refused))
+            if refused.value { return .failure(.host("network", "Unexpected redirect")) }
+            let redirected = received.url != nil && received.url != request.url
+            return .success(response(from: received, data: data, request: request, useCookies: useCookies, redirected: redirected))
         } catch {
             return .failure(.host("network", error.localizedDescription))
         }
@@ -867,42 +1052,44 @@ final class PluginRuntime: @unchecked Sendable {
     private func upload(_ request: URLRequest, file: URL, offset: UInt64, length: Int64, cookies useCookies: Bool,
                         progressID: Int) async -> Result<Any, PluginError> {
         var request = request
-        if useCookies, let url = request.url, request.value(forHTTPHeaderField: "Cookie") == nil, let header = cookies.header(for: url) {
-            request.setValue(header, forHTTPHeaderField: "Cookie")
+        if useCookies, let url = request.url {
+            let explicit = request.value(forHTTPHeaderField: "Cookie")
+            cookies.learn(explicit: explicit, for: url)
+            if let header = cookies.mergedHeader(for: url, explicit: explicit) {
+                request.setValue(header, forHTTPHeaderField: "Cookie")
+            }
         }
         do {
             let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            let progress = UploadProgress { [weak self] sent, total in
+            let refused = RefusedBox()
+            let handler = redirectHandler(mode: .follow, useCookies: useCookies, refused: refused)
+            let progress: @Sendable (Int64, Int64) -> Void = { [weak self] sent, total in
                 self?.queue.async { [weak self] in
                     self?.context?.objectForKeyedSubscript("__coda_progress__")?.call(withArguments: [progressID, sent, total])
                 }
             }
             let data: Data, response: URLResponse
             if offset == 0, length < 0 {
-                (data, response) = try await session.upload(for: request, fromFile: file, delegate: progress)
+                (data, response) = try await BoundedNetworking.upload(
+                    session: session, request: request, file: file, body: nil,
+                    limit: 16 * 1024 * 1024, redirect: handler, progress: progress)
             } else {
                 let handle = try FileHandle(forReadingFrom: file)
                 defer { try? handle.close() }
                 try handle.seek(toOffset: offset)
                 let count = length < 0 ? size - Int(offset) : Int(length)
-                let chunk = try handle.read(upToCount: max(0, count)) ?? Data()
-                (data, response) = try await session.upload(for: request, from: chunk, delegate: progress)
+                guard count >= 0, count <= 512 * 1024 * 1024 else {
+                    return .failure(.host("resource-limit", "Upload chunk too large"))
+                }
+                let chunk = try handle.read(upToCount: count) ?? Data()
+                (data, response) = try await BoundedNetworking.upload(
+                    session: session, request: request, file: nil, body: chunk,
+                    limit: 16 * 1024 * 1024, redirect: handler, progress: progress)
             }
-            return .success(self.response(from: response, data: data, request: request, useCookies: useCookies, redirected: false))
+            let redirected = response.url != nil && response.url != request.url
+            return .success(self.response(from: response, data: data, request: request, useCookies: useCookies, redirected: redirected))
         } catch {
             return .failure(.host("network", error.localizedDescription))
-        }
-    }
-
-    private final class UploadProgress: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        let report: (Int64, Int64) -> Void
-        private var last = Date.distantPast
-        init(report: @escaping (Int64, Int64) -> Void) { self.report = report }
-        func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
-                        totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
-            guard Date().timeIntervalSince(last) > 0.2 || totalBytesSent == totalBytesExpectedToSend else { return }
-            last = Date()
-            report(totalBytesSent, totalBytesExpectedToSend)
         }
     }
 
@@ -960,22 +1147,36 @@ final class PluginRuntime: @unchecked Sendable {
         let boundary = "----CodaBoundary" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         var body = Data()
         let count = Int(fields?.objectForKeyedSubscript("length")?.toInt32() ?? 0)
+        guard count <= 64 else { throw HostFailure("invalid-argument", "too many multipart fields") }
         for index in 0..<count {
             guard let field = fields?.atIndex(index), let name = field.objectForKeyedSubscript("name")?.toString(),
                   let value = field.objectForKeyedSubscript("value"), let data = JSBytes.data(value) else {
                 throw HostFailure("invalid-argument", "multipart field needs name and value")
             }
+            func clean(_ text: String) -> Bool {
+                text.count <= 256 && !text.contains("\"") && !text.contains("\r") && !text.contains("\n")
+            }
+            guard clean(name), !name.isEmpty else {
+                throw HostFailure("invalid-argument", "multipart field name")
+            }
             body.append(Data("--\(boundary)\r\n".utf8))
             var disposition = "Content-Disposition: form-data; name=\"\(name)\""
             if let filename = field.objectForKeyedSubscript("filename"), !filename.isUndefined, !filename.isNull {
-                disposition += "; filename=\"\(filename.toString() ?? "file")\""
+                let text = filename.toString() ?? "file"
+                guard clean(text) else { throw HostFailure("invalid-argument", "multipart filename") }
+                disposition += "; filename=\"\(text)\""
             }
             body.append(Data((disposition + "\r\n").utf8))
             if let type = field.objectForKeyedSubscript("contentType"), !type.isUndefined, !type.isNull {
-                body.append(Data("Content-Type: \(type.toString() ?? "application/octet-stream")\r\n".utf8))
+                let text = type.toString() ?? "application/octet-stream"
+                guard clean(text) else { throw HostFailure("invalid-argument", "multipart contentType") }
+                body.append(Data("Content-Type: \(text)\r\n".utf8))
             }
             body.append(Data("\r\n".utf8))
             body.append(data)
+            guard body.count <= 64 * 1024 * 1024 else {
+                throw HostFailure("resource-limit", "multipart body too large")
+            }
             body.append(Data("\r\n".utf8))
         }
         body.append(Data("--\(boundary)--\r\n".utf8))

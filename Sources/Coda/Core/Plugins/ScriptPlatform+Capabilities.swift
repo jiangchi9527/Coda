@@ -432,7 +432,7 @@ extension ScriptPlatform: PlatformPlayback, PlatformAudioQualities, PlatformPlay
         }
         return .init(url: ScriptAudioSource.stream(value)?.absoluteString, durationMS: value["durationMs"]?.int,
                      bitrate: value["bitrate"]?.int, size: value["size"]?.int, format: value["format"]?.string,
-                     level: value["quality"]?.string ?? level)
+                     level: value["quality"]?.string ?? level, headers: ScriptAudioSource.headers(value))
     }
 
     func qualityOptions(for song: ProviderSong, id: Int) async throws -> [AudioQualityOption] {

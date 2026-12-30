@@ -109,7 +109,7 @@ final class NetworkingClient {
                 completion(Result<Data, Error>.failure(error))
                 return
             }
-            if let data {
+            if let data, data.count <= 64 * 1024 * 1024 {
                 if let sink, let http = response as? HTTPURLResponse,
                    var range = HTTPAudioDataRange(response: http), let chunk = range.consume(data) {
                     sink(chunk)

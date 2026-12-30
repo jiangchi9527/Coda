@@ -21,6 +21,7 @@ struct PlayerBar: View {
 /// - Right: Lyrics / Queue / AirPlay-Device / Volume utility cluster
 /// Gracefully collapses secondary clusters at narrower window widths.
 struct AdaptiveCapsulePlayerBar: View {
+    @ObservedObject private var localLibrary = LocalLibraryStore.shared
     var transitionNamespace: Namespace.ID? = nil
 
     @EnvironmentObject private var player: PlayerService
@@ -167,7 +168,7 @@ struct AdaptiveCapsulePlayerBar: View {
                     VStack(alignment: .leading, spacing: 1) {
                         HStack(spacing: 4) {
                             Button(action: showNowPlaying) {
-                                Text(player.currentTrack?.name ?? String(localized: "未在播放"))
+                                Text(player.currentTrack?.displayTitle ?? String(localized: "未在播放"))
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
@@ -235,30 +236,28 @@ struct AdaptiveCapsulePlayerBar: View {
 
     @ViewBuilder
     private func inlineFavoriteStar(for track: Track) -> some View {
-        let liked = account.isLiked(track.id)
-        let provider = account.provider(for: track)
-        let canCollect = provider.supportsFavoriteChanges || provider.supports(.playlistTrackAddition)
-        if canCollect {
-            Button {
-                #if os(macOS)
-                AddToPlaylistPresenter.shared.track = track
-                #else
-                favoriteSheetTrack = track
-                #endif
-            } label: {
-                Image(systemName: liked ? "star.fill" : "star")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(liked ? Color(red: 0.96, green: 0.75, blue: 0.14) : Color.secondary.opacity(0.6))
-                    .frame(width: 18, height: 18)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("收藏")
-            .accessibilityValue(liked ? "已收藏到「我喜欢」" : "")
+        // Always available: local favorites cover sources without
+        // platform favorites (Bilibili), so the star never disappears.
+        let liked = FavoriteActions.isFavorited(track)
+        Button {
             #if os(macOS)
-            .help(String(localized: "收藏"))
+            AddToPlaylistPresenter.shared.track = track
+            #else
+            favoriteSheetTrack = track
             #endif
+        } label: {
+            Image(systemName: liked ? "star.fill" : "star")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(liked ? Color(red: 0.96, green: 0.75, blue: 0.14) : Color.secondary.opacity(0.6))
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("收藏")
+        .accessibilityValue(liked ? "已收藏" : "")
+        #if os(macOS)
+        .help(String(localized: "收藏"))
+        #endif
     }
 
     @ViewBuilder
@@ -348,7 +347,7 @@ struct AdaptiveCapsulePlayerBar: View {
     }
 
     private var nowPlayingAccessibilityLabel: String {
-        let title = player.currentTrack?.name ?? String(localized: "正在播放")
+        let title = player.currentTrack?.displayTitle ?? String(localized: "正在播放")
         guard let artist = player.currentTrack?.artistNames, !artist.isEmpty else { return title }
         return "\(title)，\(artist)"
     }
@@ -547,6 +546,7 @@ private struct AppleMusicCapsuleScrubber: View {
 
 /// One row on Mac and iPad, fitted to the space remaining beside the sidebar.
 private struct DockedPlayerBar: View {
+    @ObservedObject private var localLibrary = LocalLibraryStore.shared
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
@@ -590,7 +590,7 @@ private struct DockedPlayerBar: View {
                 CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
                     .modifier(PlayerArtworkFrame(size: 40, style: .dock))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(player.currentTrack?.name ?? String(localized: "未在播放"))
+                    Text(player.currentTrack?.displayTitle ?? String(localized: "未在播放"))
                         .font(Theme.Typography.trackTitle)
                         .frame(height: 18)
                         .foregroundStyle(.primary)
@@ -777,19 +777,18 @@ private struct PlayerFavoriteButtonBody: View {
     let isSelected: Bool
     let onOpen: (() -> Void)?
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var localLibrary = LocalLibraryStore.shared
     @State private var feedbackTrigger = 0
     #if os(iOS)
     @State private var sheetTrack: Track?
     #endif
 
-    private var canCollect: Bool {
-        guard let track else { return false }
-        let provider = account.provider(for: track)
-        return provider.supportsFavoriteChanges || provider.supports(.playlistTrackAddition)
-    }
+    /// Every song can be collected now: sources without platform
+    /// favorites (Bilibili) collect locally.
+    private var canCollect: Bool { track != nil }
 
     var body: some View {
-        let liked = track.map { account.isLiked($0.id) } ?? false
+        let liked = track.map { FavoriteActions.isFavorited($0) } ?? false
         Button {
             guard let track else { return }
             if let onOpen { onOpen(); return }
@@ -818,7 +817,7 @@ private struct PlayerFavoriteButtonBody: View {
         #endif
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityLabel("收藏")
-        .accessibilityValue(liked ? "已收藏到「我喜欢」" : "")
+        .accessibilityValue(liked ? "已收藏" : "")
         .help(String(localized: "收藏"))
     }
 }

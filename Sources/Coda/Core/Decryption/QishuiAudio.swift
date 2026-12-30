@@ -394,7 +394,8 @@ enum QishuiAudio {
             var request = URLRequest(url: url, timeoutInterval: 8)
             request.setValue(agent, forHTTPHeaderField: "User-Agent")
             request.setValue("bytes=\(lower)-\(upper)", forHTTPHeaderField: "Range")
-            guard let (data, response) = try? await session.data(for: request),
+            guard let (data, response) = try? await BoundedNetworking.data(
+                      session: session, request: request, limit: 4 * 1024 * 1024 + 64 * 1024),
                   let status = (response as? HTTPURLResponse)?.statusCode,
                   status == 206 || (lower == 0 && status == 200),
                   !data.isEmpty else { return nil }
@@ -465,7 +466,9 @@ enum QishuiAudio {
             var request = URLRequest(url: url, timeoutInterval: 8)
             request.setValue(agent, forHTTPHeaderField: "User-Agent")
             request.setValue("bytes=0-\(upper - 1)", forHTTPHeaderField: "Range")
-            guard let (data, response) = try? await session.data(for: request, delegate: QishuiAudioNoRedirect()),
+            guard let (data, response) = try? await BoundedNetworking.data(
+                      session: session, request: request, limit: 4 * 1024 * 1024 + 64 * 1024,
+                      redirect: { _, _ in nil }),
                   let status = (response as? HTTPURLResponse)?.statusCode, status == 206 || status == 200 else { return nil }
             return data
         }
@@ -509,7 +512,9 @@ enum QishuiAudio {
                         request.setValue(agent, forHTTPHeaderField: "User-Agent")
                         for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
                         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
-                        let (file, response) = try await session.download(for: request, delegate: followsRedirects ? nil : QishuiAudioNoRedirect())
+                        let (file, response) = try await BoundedNetworking.download(
+                            session: session, request: request, limit: Int64(range.count),
+                            redirect: followsRedirects ? BoundedNetworking.publicRedirect : { _, _ in nil })
                         let http = response as? HTTPURLResponse
                         let count = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
                         let total = http?.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap { Int($0) }

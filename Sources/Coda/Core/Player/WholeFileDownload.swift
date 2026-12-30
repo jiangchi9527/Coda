@@ -20,13 +20,18 @@ enum WholeFileDownload {
         return url
     }
 
-    static func fetch(_ url: URL) async throws -> URL {
+    static func fetch(_ url: URL, headers: [String: String] = [:]) async throws -> URL {
         if ContentDecryption.isEncrypted(url) {
-            return try await ContentDecryption.playable(url)
+            return try await ContentDecryption.playable(url, headers: headers)
         }
+        guard NetworkAddressGuard.isPublicHTTP(url) else { throw Failure.status(0) }
         var request = URLRequest(url: url)
-        request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
-        let (temporary, response) = try await session.download(for: request)
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
+        if request.value(forHTTPHeaderField: "User-Agent") == nil {
+            request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
+        }
+        let (temporary, response) = try await BoundedNetworking.download(
+            session: session, request: request, limit: 512 * 1024 * 1024)
         defer { try? FileManager.default.removeItem(at: temporary) }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw Failure.status(http.statusCode)

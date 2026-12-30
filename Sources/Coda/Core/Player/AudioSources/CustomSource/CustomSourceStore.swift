@@ -139,10 +139,11 @@ final class CustomSourceStore: ObservableObject {
 
     func importOnline(_ address: String) async throws -> CustomSource {
         guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
-              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { throw ImportError.invalidURL }
+              NetworkAddressGuard.isPublicHTTP(url) else { throw ImportError.invalidURL }
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await BoundedNetworking.data(
+            session: BoundedNetworking.session(timeout: 20), request: request, limit: 4 * 1024 * 1024)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw ImportError.download(http.statusCode)
         }

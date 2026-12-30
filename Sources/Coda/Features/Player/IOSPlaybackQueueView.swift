@@ -93,7 +93,7 @@ struct IOSInlinePlaybackQueueView: View {
                     .frame(width: 48, height: 48)
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
-                    Text(track.name)
+                    Text(track.displayTitle)
                         .font(Theme.Typography.body.weight(.medium))
                         .foregroundStyle(.white.opacity(0.95))
                     Text(track.artistNames)

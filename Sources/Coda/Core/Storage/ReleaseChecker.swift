@@ -24,7 +24,7 @@ enum ReleaseChecker {
         var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(CodaIdentity.releaseRepository)/releases/latest")!)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await BoundedNetworking.data(session: BoundedNetworking.session(timeout: 15), request: request, limit: 1024 * 1024)
         return try parseLatest(data: data, response: response)
     }
 

@@ -51,6 +51,12 @@ struct MusicProvider: RawRepresentable, Hashable, Codable, Identifiable, Sendabl
 
     var id: String { rawValue }
     var description: String { rawValue }
+    /// A MusicFree plugin wrapped by the shim (`MusicFreePackage`): its
+    /// source id is namespaced `mf.*`, so it can never collide with or
+    /// impersonate a Coda-native source. This prefix is the one place the
+    /// ecosystem is decided; search scope filtering uses it, playback and
+    /// the plugin pipeline stay ecosystem-agnostic.
+    var isMusicFree: Bool { rawValue.hasPrefix("mf.") }
     var supportsFavoriteChanges: Bool { supports(.favoriteChanges) }
     /// NetEase's playlistChanges covers track edits only; renaming is wired per platform.
     var supportsPlaylistRename: Bool { descriptor.renamesPlaylists && supports(.playlistChanges) }

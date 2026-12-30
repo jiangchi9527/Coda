@@ -54,7 +54,7 @@ final class PluginInterface: ObservableObject, PluginInterfaceServices {
     func hide(_ page: PluginWebPage) { if self.page === page { self.page = nil } }
 
     func openExternal(_ url: URL) {
-        guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+        guard NetworkAddressGuard.isPublicHTTP(url) else { return }
         #if os(macOS)
         NSWorkspace.shared.open(url)
         #else
@@ -100,6 +100,7 @@ final class PluginWebSession: NSObject, ObservableObject, Identifiable, WKNaviga
     let request: PluginWebSessionRequest
     let pluginID: String
     let pluginName: String
+    let plugin: PluginManifest
     /// Asked for during the plugin's sign-in: the sign-in page shows it, because
     /// the main window cannot present anything while that page is open.
     let isOverSignIn: Bool
@@ -114,6 +115,7 @@ final class PluginWebSession: NSObject, ObservableObject, Identifiable, WKNaviga
         self.request = request
         pluginID = plugin.id
         pluginName = plugin.name.localized
+        self.plugin = plugin
         self.isOverSignIn = isOverSignIn
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
@@ -124,14 +126,23 @@ final class PluginWebSession: NSObject, ObservableObject, Identifiable, WKNaviga
         webView.uiDelegate = self
     }
 
-    var title: String { request.title ?? String(localized: "\(pluginName) 登录") }
+    /// The plugin's own title never stands alone: who opened the page is
+    /// always in front of it (audit A-11).
+    var title: String {
+        guard let own = request.title, !own.isEmpty else { return String(localized: "\(pluginName) 登录") }
+        return "\(pluginName) · \(own.prefix(60))"
+    }
 
     func run() async throws -> PluginWebSessionResult {
         let store = webView.configuration.websiteDataStore.httpCookieStore
         for cookie in request.cookies {
             guard let name = cookie["name"], let value = cookie["value"] else { continue }
+            let domain = (cookie["domain"] ?? request.url.host ?? "").lowercased()
+            let bare = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+            // Preset cookies only for hosts the plugin declared (A-11).
+            guard plugin.allows(host: bare) else { continue }
             var properties: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .path: cookie["path"] ?? "/"]
-            properties[.domain] = cookie["domain"] ?? request.url.host ?? ""
+            properties[.domain] = domain
             if let made = HTTPCookie(properties: properties) { await store.setCookie(made) }
         }
         return try await withCheckedThrowingContinuation { continuation in
@@ -158,7 +169,13 @@ final class PluginWebSession: NSObject, ObservableObject, Identifiable, WKNaviga
         guard !finished else { return }
         let url = address ?? webView.url?.absoluteString ?? request.url.absoluteString
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-            let list = cookies.map { cookie in
+            guard let self else { return }
+            // Only declared hosts' cookies go back to the plugin (A-11).
+            let list = cookies.filter { cookie in
+                let domain = cookie.domain.lowercased()
+                let bare = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+                return self.plugin.allows(host: bare)
+            }.map { cookie in
                 ["name": cookie.name, "value": cookie.value, "domain": cookie.domain, "path": cookie.path]
             }
             Task { @MainActor in self?.finish(.success(PluginWebSessionResult(url: url, cookies: list))) }
@@ -174,6 +191,12 @@ final class PluginWebSession: NSObject, ObservableObject, Identifiable, WKNaviga
             await MainActor.run { complete(at: address) }
             return .cancel
         }
+        // Sign-in flows legitimately hop to identity providers, so hosts
+        // are not pinned; but only public https ever loads (A-11).
+        guard let url = navigationAction.request.url,
+              url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "about",
+              url.scheme?.lowercased() == "about" || NetworkAddressGuard.isPublicHTTP(url)
+        else { return .cancel }
         return .allow
     }
 
@@ -193,7 +216,8 @@ final class PluginWebSession: NSObject, ObservableObject, Identifiable, WKNaviga
     /// Sign-in with another service opens a window; there is only this one.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if action.targetFrame == nil, action.request.url?.scheme == "https" { webView.load(action.request) }
+        if action.targetFrame == nil, let url = action.request.url,
+           url.scheme?.lowercased() == "https", NetworkAddressGuard.isPublicHTTP(url) { webView.load(action.request) }
         return nil
     }
 
@@ -228,7 +252,7 @@ struct PluginWebSessionView: View {
             HStack(spacing: Theme.Spacing.component) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(session.title).font(Theme.Typography.sectionTitle)
-                    Text(session.address.isEmpty ? String(localized: "由插件「\(session.pluginName)」打开") : session.address)
+                    Text("由插件「\(session.pluginName)」打开 · \(session.address.isEmpty ? (session.request.url.host ?? "") : session.address)")
                         .font(Theme.Typography.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

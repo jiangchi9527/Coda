@@ -22,6 +22,8 @@ struct QueuePrefetchSource {
     /// The source the cache records, as playback records it.
     var cacheSource: AudioCacheSource = .netease
     var servedBitrate: Int? = nil
+    /// Sanitised request headers the address needs (`StreamHeaders`).
+    var headers: [String: String] = [:]
     /// The source and goal the cache records with the file.
     var origin = AudioCacheOrigin()
 }
@@ -77,7 +79,14 @@ final class QueuePrefetcher {
          cacheLimitMB: @escaping () async -> Int = { await SettingsManager.shared.effectiveAudioCacheSizeMB() },
          isDownloaded: @escaping @MainActor (Int) -> Bool = { DownloadManager.shared.isDownloaded(trackID: $0) },
          resolver: @escaping Resolver = QueuePrefetcher.resolveSongURL,
-         download: @escaping Downloader = { try await URLSession.shared.download(for: $0) },
+         download: @escaping Downloader = { request in
+             // Never the shared session: its cookie store must not ride
+             // to a plugin-chosen address (audit A-03), and the download
+             // is capped while streaming, not after (A-10).
+             try await BoundedNetworking.download(
+                 session: BoundedNetworking.session(timeout: 30, resourceTimeout: 600),
+                 request: request, limit: 512 * 1024 * 1024)
+         },
          completion: @escaping (Track) async -> Void = QueuePrefetcher.keepPlaybackData) {
         self.cache = cache
         self.limits = limits
@@ -248,9 +257,13 @@ final class QueuePrefetcher {
             try fileManager.copyItem(at: source.url, to: temporary)
             contentType = nil
         } else {
+            guard NetworkAddressGuard.isPublicHTTP(ContentDecryption.remote(source.url)) else {
+                throw URLError(.badURL)
+            }
             let lock = try ContentDecryption.fileLock(for: source.url)
             let remoteURL = ContentDecryption.remote(source.url)
             var urlRequest = URLRequest(url: NeteaseCDNHost.preferred(for: remoteURL))
+            for (field, value) in source.headers { urlRequest.setValue(value, forHTTPHeaderField: field) }
             urlRequest.allowsExpensiveNetworkAccess = false
             urlRequest.allowsConstrainedNetworkAccess = false
             if lock != nil {
@@ -347,7 +360,7 @@ final class QueuePrefetcher {
                 ? Int64((try? source.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) : 0
             return .init(url: source.url, servedQuality: source.quality?.rawValue, byteCount: byteCount,
                          fileExtension: source.url.pathExtension.isEmpty ? nil : source.url.pathExtension,
-                         cacheSource: .external(source.displayName), servedBitrate: source.bitrate,
+                         cacheSource: .external(source.displayName), servedBitrate: source.bitrate, headers: source.headers,
                          origin: AudioCacheOrigin(sourceID: source.id, pin: source.pin, bestFor: Self.goal(quality)))
         }
         guard let data = resolution.data, !resolution.isTrial, let url = resolution.url else { return nil }
@@ -356,7 +369,7 @@ final class QueuePrefetcher {
             : Int64(max(data.size, 0))
         let ext = url.isFileURL && !url.pathExtension.isEmpty ? url.pathExtension : data.type
         return .init(url: url, servedQuality: data.level, byteCount: byteCount, fileExtension: ext,
-                     cacheSource: .netease, servedBitrate: data.br > 0 ? data.br : nil,
+                     cacheSource: .netease, servedBitrate: data.br > 0 ? data.br : nil, headers: resolution.headers,
                      origin: AudioCacheOrigin(bestFor: Self.goal(quality)))
     }
 

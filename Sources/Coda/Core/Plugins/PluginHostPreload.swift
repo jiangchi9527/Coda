@@ -13,6 +13,14 @@ enum PluginHostPreload {
   delete globalThis.__coda_native__;
   const setup = N.setup;
   const freeze = Object.freeze;
+  // Host bridge globals are non-writable/non-configurable: plugin code
+  // (above all a MusicFree factory, which must never reach `coda`) cannot
+  // replace them to hijack the bridge (audit B-01).
+  function lockGlobal(name, value) {
+    Object.defineProperty(globalThis, name, {
+      value: value, writable: false, configurable: false, enumerable: false,
+    });
+  }
 
   // ---------- errors ----------
   class CodaSourceError extends Error {
@@ -42,23 +50,24 @@ enum PluginHostPreload {
   const pending = new Map();
   let nextCall = 1;
   function host(name, args, onProgress) {
+    if (pending.size >= 256) return Promise.reject(new CodaSourceError('resource-limit', 'Too many pending host calls'));
     return new Promise(function (resolve, reject) {
       const id = nextCall++;
       pending.set(id, { resolve: resolve, reject: reject, onProgress: onProgress });
       N.async(name, id, args || []);
     });
   }
-  globalThis.__coda_settle__ = function (id, ok, value) {
+  lockGlobal('__coda_settle__', function (id, ok, value) {
     const entry = pending.get(id);
     if (!entry) return;
     pending.delete(id);
     if (ok) entry.resolve(value);
     else entry.reject(new CodaSourceError(value && value.code || 'network', value && value.message, value && value.details));
-  };
-  globalThis.__coda_progress__ = function (id, done, total) {
+  });
+  lockGlobal('__coda_progress__', function (id, done, total) {
     const entry = pending.get(id);
     if (entry && entry.onProgress) { try { entry.onProgress(done, total); } catch (_) {} }
-  };
+  });
   const sync = function (name) { return N.sync(name, Array.prototype.slice.call(arguments, 1)); };
 
   // ---------- timers ----------
@@ -66,34 +75,37 @@ enum PluginHostPreload {
   let nextTimer = 1;
   function schedule(fn, delay, args, repeat) {
     if (typeof fn !== 'function') throw new TypeError('callback must be a function');
+    if (timers.size >= 256) throw new CodaSourceError('resource-limit', 'Too many timers');
     const id = nextTimer++;
     timers.set(id, { fn: fn, args: args, delay: Math.max(0, Number(delay) || 0), repeat: repeat });
     N.sync('timer', [id, Math.max(0, Number(delay) || 0)]);
     return id;
   }
-  globalThis.__coda_timer__ = function (id) {
+  lockGlobal('__coda_timer__', function (id) {
     const timer = timers.get(id);
     if (!timer) return;
     if (timer.repeat) N.sync('timer', [id, Math.max(10, timer.delay)]); else timers.delete(id);
     try { timer.fn.apply(undefined, timer.args); } catch (error) { N.sync('log', ['error', 'timer: ' + describeError(error).message]); }
-  };
-  globalThis.setTimeout = function (fn, delay) { return schedule(fn, delay, Array.prototype.slice.call(arguments, 2), false); };
-  globalThis.setInterval = function (fn, delay) { return schedule(fn, delay, Array.prototype.slice.call(arguments, 2), true); };
-  globalThis.clearTimeout = globalThis.clearInterval = function (id) { timers.delete(id); };
-  globalThis.queueMicrotask = function (fn) { Promise.resolve().then(fn); };
+  });
+  lockGlobal('setTimeout', function (fn, delay) { return schedule(fn, delay, Array.prototype.slice.call(arguments, 2), false); });
+  lockGlobal('setInterval', function (fn, delay) { return schedule(fn, delay, Array.prototype.slice.call(arguments, 2), true); });
+  const clearTimer = function (id) { timers.delete(id); };
+  lockGlobal('clearTimeout', clearTimer);
+  lockGlobal('clearInterval', clearTimer);
+  lockGlobal('queueMicrotask', function (fn) { Promise.resolve().then(fn); });
 
   // ---------- text, base64 ----------
-  globalThis.TextEncoder = class TextEncoder {
+  lockGlobal('TextEncoder', class TextEncoder {
     get encoding() { return 'utf-8'; }
     encode(text) { return sync('utf8.encode', String(text === undefined ? '' : text)); }
-  };
-  globalThis.TextDecoder = class TextDecoder {
+  });
+  lockGlobal('TextDecoder', class TextDecoder {
     constructor(label) { this.label = String(label || 'utf-8').toLowerCase(); }
     get encoding() { return this.label; }
     decode(bytes) { return bytes === undefined ? '' : sync('text.decode', bytes, this.label); }
-  };
-  globalThis.atob = function (text) { return sync('atob', String(text)); };
-  globalThis.btoa = function (text) { return sync('btoa', String(text)); };
+  });
+  lockGlobal('atob', function (text) { return sync('atob', String(text)); });
+  lockGlobal('btoa', function (text) { return sync('btoa', String(text)); });
 
   // ---------- URL ----------
   function formEncode(text) {
@@ -153,7 +165,7 @@ enum PluginHostPreload {
     get size() { return this._list.length; }
     toString() { return this._list.map(function (p) { return formEncode(p[0]) + '=' + formEncode(p[1]); }).join('&'); }
   }
-  globalThis.URLSearchParams = URLSearchParams;
+  lockGlobal('URLSearchParams', URLSearchParams);
 
   class URL {
     constructor(href, base) {
@@ -197,7 +209,7 @@ enum PluginHostPreload {
     toString() { return this.href; }
     toJSON() { return this.href; }
   }
-  globalThis.URL = URL;
+  lockGlobal('URL', URL);
 
   // ---------- console ----------
   function format(args) {
@@ -213,7 +225,7 @@ enum PluginHostPreload {
     warn: function () { N.sync('log', ['warn', format(arguments)]); },
     error: function () { N.sync('log', ['error', format(arguments)]); },
   });
-  globalThis.console = freeze({ log: log.info, info: log.info, debug: log.debug, warn: log.warn, error: log.error, trace: log.debug });
+  lockGlobal('console', freeze({ log: log.info, info: log.info, debug: log.debug, warn: log.warn, error: log.error, trace: log.debug }));
 
   // ---------- coda.codec ----------
   const codec = freeze({
@@ -303,7 +315,10 @@ enum PluginHostPreload {
     } else if (Array.isArray(init)) {
       for (const pair of init) result[String(pair[0])] = String(pair[1]);
     } else {
-      for (const key of Object.keys(init)) if (init[key] != null) result[key] = String(init[key]);
+      for (const key of Object.keys(init)) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        if (init[key] != null) result[key] = String(init[key]);
+      }
     }
     return result;
   }
@@ -387,8 +402,8 @@ enum PluginHostPreload {
       }], options.onProgress).then(function (raw) { return new Response(raw); });
     },
   });
-  globalThis.fetch = fetch;
-  globalThis.Headers = Headers;
+  lockGlobal('fetch', fetch);
+  lockGlobal('Headers', Headers);
 
   // ---------- storage, secrets, files, ui, device, i18n ----------
   const storage = freeze({
@@ -512,7 +527,7 @@ enum PluginHostPreload {
       N.settle(id, true, json === undefined ? 'null' : json);
     }, function (error) { N.settle(id, false, describeError(error)); });
   }
-  globalThis.__coda_invoke__ = function (id, sourceID, capability, member, argsJSON) {
+  lockGlobal('__coda_invoke__', function (id, sourceID, capability, member, argsJSON) {
     let result;
     try {
       const def = registered.get(sourceID);
@@ -531,10 +546,20 @@ enum PluginHostPreload {
       result = Promise.reject(error);
     }
     settleCall(id, result);
-  };
+  });
 
   let dispose = null;
-  globalThis.__coda_activate__ = function (id) {
+  // Activation is one-shot and the activate function is captured into
+  // this closure on the first call. A MusicFree factory only runs inside
+  // that first call, so it can never replace `module.exports.activate`
+  // and re-trigger activation to capture `coda` (audit B-01).
+  let activated = false;
+  lockGlobal('__coda_activate__', function (id) {
+    if (activated) {
+      settleCall(id, Promise.reject(new CodaSourceError('script', 'Plugin already activated')));
+      return;
+    }
+    activated = true;
     let result;
     try {
       const module = globalThis.__coda_module__ || {};
@@ -549,12 +574,12 @@ enum PluginHostPreload {
       result = Promise.reject(error);
     }
     settleCall(id, result);
-  };
-  globalThis.__coda_deactivate__ = function () {
+  });
+  lockGlobal('__coda_deactivate__', function () {
     if (typeof dispose === 'function') { try { dispose(); } catch (_) {} }
     dispose = null;
     timers.clear();
-  };
+  });
 
   const coda = freeze({
     version: setup.hostVersion,
@@ -562,9 +587,10 @@ enum PluginHostPreload {
     sources: sources, net: net, crypto: crypto, codec: codec, decrypt: decrypt,
     storage: storage, secrets: secrets, files: files, ui: ui, device: device, i18n: i18n, log: log,
   });
-  globalThis.module = { exports: {} };
-  globalThis.exports = globalThis.module.exports;
-  globalThis.__coda_module__ = globalThis.module;
+  const hostModule = { exports: {} };
+  lockGlobal('module', hostModule);
+  lockGlobal('exports', hostModule.exports);
+  lockGlobal('__coda_module__', hostModule);
 })();
 """#
 }

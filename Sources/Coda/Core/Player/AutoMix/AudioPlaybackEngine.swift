@@ -8,6 +8,8 @@ struct PlaybackSource: Equatable, Sendable {
     /// File extension or container name, for the analyzer's staged copy.
     let format: String?
     var bufferDuration: TimeInterval = 8
+    /// Sanitised request headers the address needs (`StreamHeaders`).
+    var headers: [String: String] = [:]
 }
 
 /// MeloX's playback engine on both platforms: two `AudioPlaybackDeck`s behind
@@ -95,12 +97,12 @@ final class AudioPlaybackEngine {
 
     func load(_ source: URL, identifier: Int? = nil,
               startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8,
-              startTimeout: TimeInterval? = nil) async -> Bool {
+              startTimeout: TimeInterval? = nil, headers: [String: String] = [:]) async -> Bool {
         controller.cancel(wantsPlayback: false)
         wantsPlayback = autoplay
         startClock()
         return await activeDeck.load(source, identifier: identifier, startAt: startAt, autoplay: autoplay,
-                                     bufferDuration: bufferDuration, startTimeout: startTimeout)
+                                     bufferDuration: bufferDuration, startTimeout: startTimeout, headers: headers)
     }
 
     func play() {

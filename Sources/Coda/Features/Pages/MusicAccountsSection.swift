@@ -10,6 +10,7 @@ final class MusicAccountsPresentation: ObservableObject {
         didSet { if let errorMessage { RunLog.error(.account, "账号操作失败：\(errorMessage)") } }
     }
     @Published var pendingRemoval: MusicAccount?
+    @Published var confirmsExport = false
 }
 
 /// Which settings section is being reordered (only the accounts now; custom
@@ -115,10 +116,7 @@ struct MusicAccountsSection: View {
                 .modifier(AccountActionStyle())
                 .disabled(manager.isSwitching)
                 Button {
-                    do {
-                        Platform.copyToPasteboard(string: try manager.exportLoginData())
-                        ToastCenter.shared.show("登录数据已复制到剪贴板")
-                    } catch { presentation.errorMessage = error.localizedDescription }
+                    presentation.confirmsExport = true
                 } label: {
                     actionLabel("导出登录数据到剪贴板", systemImage: "square.and.arrow.up")
                 }
@@ -393,6 +391,17 @@ struct MusicAccountsPresenter: ViewModifier {
                 }
                 Button("取消", role: .cancel) { presentation.pendingRemoval = nil }
             } message: { Text("移除本机保存的登录凭证，之后可以重新登录。") }
+            .confirmationDialog("导出全部登录数据？", isPresented: $presentation.confirmsExport, titleVisibility: .visible) {
+                Button("复制到剪贴板", role: .destructive) {
+                    do {
+                        Platform.copySensitiveToPasteboard(string: try manager.exportLoginData())
+                        ToastCenter.shared.show("登录数据已复制（本机剪贴板，尽快粘贴使用）")
+                    } catch { presentation.errorMessage = error.localizedDescription }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("剪贴板里将包含全部账号的登录凭证，拿到它的人可以直接登录你的账号。只粘贴到你信任的地方，用完后复制别的内容覆盖它。")
+            }
     }
 }
 

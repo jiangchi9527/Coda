@@ -46,7 +46,8 @@ struct ScriptAudioSource: AudioSource, @unchecked Sendable {
         guard let stream = Self.stream(value) else { return nil }
         let served = value["quality"]?.string.flatMap(AudioQuality.init(rawValue:))
         return AudioSourceStream(url: stream, quality: served, bitrate: value["bitrate"]?.int,
-                                 title: value["title"]?.string ?? served.map { AudioQualityOption.unifiedTitle(quality: $0) })
+                                 title: value["title"]?.string ?? served.map { AudioQualityOption.unifiedTitle(quality: $0) },
+                                 headers: Self.headers(value))
     }
 
     func qualityOptions(_ query: AudioSourceQuery) async throws -> [AudioQualityOption] {
@@ -88,7 +89,9 @@ struct ScriptAudioSource: AudioSource, @unchecked Sendable {
                                     album: query.album, coverURL: nil, duration: TimeInterval(query.durationMS) / 1000,
                                     reference: reference)
             object["id"] = .string(song.platformHandle)
-            object["data"] = .object(PluginModels.data(of: song))
+            // Another plugin's data crosses here: credential-shaped
+            // fields do not (audit B-13).
+            object["data"] = .object(PluginDataSanitizer.cleaned(PluginModels.data(of: song)))
         }
         return .object(object)
     }
@@ -96,12 +99,33 @@ struct ScriptAudioSource: AudioSource, @unchecked Sendable {
     /// The stream address, carrying the decryption key when the plugin
     /// declared the file encrypted (`ContentDecryption`).
     static func stream(_ value: JSONValue) -> URL? {
-        guard let address = value["url"]?.string, let url = URL(string: address) ?? LXScriptRuntime.url(address) else { return nil }
+        // Plugin-chosen addresses must be public http(s): no file://, no
+        // LAN/loopback SSRF (audit A-02/B-08). The encryption wrapper is
+        // added by the host afterwards, so it is not affected.
+        guard let address = value["url"]?.string, address.count <= 8192,
+              let url = URL(string: address) ?? LXScriptRuntime.url(address),
+              NetworkAddressGuard.isPublicHTTP(url) else { return nil }
         guard let encryption = value["encryption"], let name = encryption["scheme"]?.string else { return url }
         guard let scheme = ContentDecryption.AudioScheme(rawValue: name), let key = encryption["key"]?.string, !key.isEmpty else {
             return name == "qmc" ? ContentDecryption.carrying(.qmc, key: encryption["key"]?.string ?? "", url) : url
         }
         return ContentDecryption.carrying(scheme, key: key, url)
+    }
+
+    /// The request headers a `getAudioSource` answer carries: a `headers`
+    /// object, plus the `userAgent` shorthand MusicFree-style plugins use.
+    /// Sanitised here, at the trust boundary, so nothing downstream has to
+    /// re-check plugin output (`StreamHeaders`).
+    static func headers(_ value: JSONValue) -> [String: String] {
+        var raw: [String: String] = [:]
+        for (name, field) in (value["headers"]?.object ?? [:]).prefix(64) {
+            if let text = field.string, text.count <= 4096 { raw[name] = text }
+        }
+        if let agent = value["userAgent"]?.string,
+           !raw.keys.contains(where: { $0.lowercased() == "user-agent" }) {
+            raw["User-Agent"] = agent
+        }
+        return StreamHeaders.sanitized(raw)
     }
 
     static func options(_ value: JSONValue) -> [AudioQualityOption] {

@@ -12,6 +12,9 @@ final class AggregateMode: ObservableObject {
         let userID: String
         var playlists: [PlaylistSummary] = []
         var likedIDs: Set<Int> = []
+        /// The liked set came from the platform at least once; before
+        /// that it must not be trusted to clear a pending write-back.
+        var likedLoaded = false
         var error: String?
     }
 
@@ -27,6 +30,9 @@ final class AggregateMode: ObservableObject {
     @Published private(set) var order: [MusicProvider]
     private var gates: [MusicProvider: PanelRefreshGate] = [:]
     private var pendingLikes: Set<Int> = []
+    /// Serializes like/unlike per song so the last intent wins instead
+    /// of being dropped (audit C-02).
+    private var likeChains: [String: (UUID, Task<Bool, Never>)] = [:]
     private var account: AccountStore { .shared }
     private var manager: MusicAccountManager { .shared }
 
@@ -244,7 +250,10 @@ final class AggregateMode: ObservableObject {
                     liked = try await MusicLibrary.playlistDetail(id: list.id).playlist.tracks.map(\.id)
                 } else { liked = [] }
                 guard accepts(ticket, gate, provider, userID) else { return }
-                if pendingLikes.isEmpty { libraries[provider]?.likedIDs = Set(liked) }
+                if pendingLikes.isEmpty {
+                    libraries[provider]?.likedIDs = Set(liked)
+                    libraries[provider]?.likedLoaded = true
+                }
                 if provider != .netease, let current = libraries[provider]?.playlists {
                     let covered = current.map(PlatformCatalogStore.shared.applyingLikedCover)
                     if covered != current { libraries[provider]?.playlists = covered }
@@ -299,28 +308,58 @@ final class AggregateMode: ObservableObject {
     }
 
     func toggleLike(trackID: Int, on provider: MusicProvider) async {
-        guard provider.supportsFavoriteChanges else { return }
+        _ = await setLike(trackID: trackID, liked: !likedIDs(of: provider).contains(trackID), on: provider)
+    }
+
+    /// Set semantics, serialized per song: a cancel issued while a like
+    /// is in flight queues behind it and still runs (audit C-02), and
+    /// the desired state is judged against this platform's own liked
+    /// set only (C-01). Returns whether the platform now matches.
+    @discardableResult
+    func setLike(trackID: Int, liked: Bool, on provider: MusicProvider) async -> Bool {
+        let key = "\(provider.rawValue):\(trackID)"
+        let previous = likeChains[key]?.1
+        let task = Task<Bool, Never> { @MainActor in
+            _ = await previous?.value
+            return await self.performSetLike(trackID: trackID, liked: liked, on: provider)
+        }
+        let token = UUID()
+        likeChains[key] = (token, task)
+        let result = await task.value
+        if likeChains[key]?.0 == token { likeChains[key] = nil }
+        return result
+    }
+
+    private func performSetLike(trackID: Int, liked: Bool, on provider: MusicProvider) async -> Bool {
+        guard provider.supportsFavoriteChanges else { return false }
         guard libraries[provider] != nil else {
             ToastCenter.shared.show(String(localized: "启用\(provider.name)账号后即可收藏歌曲"))
-            return
+            return false
         }
-        guard pendingLikes.insert(trackID).inserted else { return }
+        if likedIDs(of: provider).contains(trackID) == liked { return true }
+        pendingLikes.insert(trackID)
         defer {
             pendingLikes.remove(trackID)
             gates[provider]?.invalidate()
         }
         gates[provider]?.invalidate()
-        let like = !isLiked(trackID)
         let userID = libraries[provider]?.userID
-        set(trackID, liked: like, on: provider)
+        set(trackID, liked: liked, on: provider)
         do {
-            try await MusicProviderContext.scope(provider) { try await MusicLibrary.likeTrack(id: trackID, like: like) }
+            try await MusicProviderContext.scope(provider) { try await MusicLibrary.likeTrack(id: trackID, like: liked) }
         } catch {
-            guard libraries[provider]?.userID == userID else { return }
-            set(trackID, liked: !like, on: provider)
+            guard libraries[provider]?.userID == userID else { return false }
+            set(trackID, liked: !liked, on: provider)
             ToastCenter.shared.show(error.localizedDescription)
+            NowPlayingManager.shared.refreshLikeState()
+            return false
         }
         NowPlayingManager.shared.refreshLikeState()
+        return true
+    }
+
+    func likedLoaded(on provider: MusicProvider) -> Bool {
+        provider == account.provider ? account.likedLoaded : libraries[provider]?.likedLoaded ?? false
     }
 
     private func set(_ trackID: Int, liked: Bool, on provider: MusicProvider) {

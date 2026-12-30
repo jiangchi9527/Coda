@@ -33,7 +33,7 @@ final class PluginWebPage: NSObject, PluginPage, Identifiable, WKNavigationDeleg
         webView.customUserAgent = request.userAgent
         webView.navigationDelegate = self
         if !request.fetchHosts.isEmpty {
-            configuration.userContentController.addScriptMessageHandler(WeakHandler(self), contentWorld: .page, name: Self.fetchHandler)
+            webView.configuration.userContentController.addScriptMessageHandler(WeakHandler(self), contentWorld: .page, name: Self.fetchHandler)
         }
     }
 
@@ -199,13 +199,32 @@ final class PluginWebPage: NSObject, PluginPage, Identifiable, WKNavigationDeleg
         guard ["GET", "POST"].contains(method) else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = method
-        let reserved: Set<String> = ["cookie", "cookie2", "host", "origin", "referer", "content-length", "connection", "user-agent"]
-        for (name, value) in object["headers"] as? [String: Any] ?? [:]
-        where !reserved.contains(name.lowercased()) && !name.lowercased().hasPrefix("sec-") {
-            request.setValue("\(value)", forHTTPHeaderField: name)
+        // Trim before the reserved check: " Cookie" must not slip past
+        // (audit A-08), and names/values are bounded like net.fetch.
+        let reserved: Set<String> = ["cookie", "cookie2", "host", "origin", "referer",
+                                     "content-length", "connection", "user-agent", "transfer-encoding"]
+        let headers = object["headers"] as? [String: Any] ?? [:]
+        guard headers.count <= 64 else { return nil }
+        var total = 0
+        for (rawName, rawValue) in headers {
+            let name = rawName.trimmingCharacters(in: .whitespaces).lowercased()
+            guard let value = rawValue as? String, value.count <= 4096,
+                  !value.contains("\r"), !value.contains("\n"),
+                  !name.isEmpty, name.count <= 128,
+                  name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "!#$%&'*+-.^_`|~".contains($0)) }),
+                  !reserved.contains(name), !name.hasPrefix("sec-") else { return nil }
+            total += name.utf8.count + value.utf8.count
+            guard total <= 32 * 1024 else { return nil }
+            request.setValue(value, forHTTPHeaderField: name)
         }
-        if method == "POST", let text = object["body"] as? String { request.httpBody = Data(text.utf8) }
-        if let agent = object["userAgent"] as? String, !agent.isEmpty { request.setValue(agent, forHTTPHeaderField: "User-Agent") }
+        if method == "POST", let text = object["body"] as? String {
+            guard text.utf8.count <= 1024 * 1024 else { return nil }
+            request.httpBody = Data(text.utf8)
+        }
+        if let agent = object["userAgent"] as? String, !agent.isEmpty {
+            guard agent.count <= 512, !agent.contains("\r"), !agent.contains("\n") else { return nil }
+            request.setValue(agent, forHTTPHeaderField: "User-Agent")
+        }
         let origin = "\(page.url.scheme ?? "https")://\(page.url.host ?? "")"
         request.setValue(origin, forHTTPHeaderField: "Origin")
         request.setValue(origin + "/", forHTTPHeaderField: "Referer")
@@ -229,18 +248,15 @@ final class PluginWebPage: NSObject, PluginPage, Identifiable, WKNavigationDeleg
         let header = Self.cookies(await allCookies(), matching: url).map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
         if !header.isEmpty { outgoing.setValue(header, forHTTPHeaderField: "Cookie") }
         // Never follows redirects: the cookies must not reach another host.
-        let (data, response) = try await Self.session.data(for: outgoing, delegate: NoRedirect())
+        let (data, response) = try await BoundedNetworking.data(
+            session: Self.session, request: outgoing, limit: 4 * 1024 * 1024, redirect: { _, _ in nil })
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         let fields = http.allHeaderFields.reduce(into: [String: String]()) { $0["\($1.key)"] = "\($1.value)" }
         let store = webView.configuration.websiteDataStore.httpCookieStore
-        for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: http.url ?? url) { await store.setCookie(cookie) }
+        for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: http.url ?? url)
+        where PluginCookieJar.maySet(cookie, from: http.url ?? url) { await store.setCookie(cookie) }
         return ["status": http.statusCode, "body": String(decoding: data, as: UTF8.self), "url": (http.url ?? url).absoluteString,
                 "headers": fields.filter { $0.key.lowercased() != "set-cookie" }]
-    }
-
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest) async -> URLRequest? { nil }
     }
 }
 
@@ -253,7 +269,7 @@ struct PluginWebPageView: View {
             HStack(spacing: Theme.Spacing.component) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(page.title).font(Theme.Typography.sectionTitle)
-                    Text("由插件「\(page.plugin.name.localized)」打开")
+                    Text("由插件「\(page.plugin.name.localized)」打开 · \(page.webView.url?.host ?? "")")
                         .font(Theme.Typography.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

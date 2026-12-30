@@ -722,7 +722,7 @@ enum MusicLibrarySort: String, CaseIterable {
     case album = "专辑名"
     case artist = "歌手名"
 
-    func tracks(_ tracks: [Track], matching filter: String) -> [Track] {
+    @MainActor func tracks(_ tracks: [Track], matching filter: String) -> [Track] {
         let order: PlaylistTrackSort
         switch self {
         case .original: order = .addedNewestFirst
@@ -732,10 +732,10 @@ enum MusicLibrarySort: String, CaseIterable {
         case .artist: order = .artistName
         }
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Local filter matches a renamed Bilibili song by its custom name
+        // and by its original title alike.
         return order.sorted(tracks).filter {
-            query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)
-                || $0.artistNames.localizedCaseInsensitiveContains(query)
-                || $0.album.name.localizedCaseInsensitiveContains(query)
+            query.isEmpty || LocalLibraryStore.shared.matches($0, query: query)
         }
     }
 }

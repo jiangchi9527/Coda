@@ -107,6 +107,10 @@ enum PlaybackSourceResolver {
         var official: Official?
 
         var isTrial: Bool { external == nil && data?.freeTrialInfo != nil }
+
+        /// Sanitised request headers the winning address needs, whichever
+        /// source won (`StreamHeaders`); empty for a plain address.
+        var headers: [String: String] { external?.headers ?? data?.headers ?? [:] }
     }
 
     /// The failure shown when no source gave an address.
@@ -164,6 +168,13 @@ enum PlaybackSourceResolver {
                                            purpose: purpose, goal: goal)
         case .auto:
             resolution = await resolveRace(track, official: known, excluding: excluded, purpose: purpose, goal: goal)
+        case .ownOnly:
+            resolution = await resolveOwnOnly(track, official: known, excluding: excluded)
+        }
+        // Mode switched to ownOnly while resolving: a foreign winner from
+        // the old mode must not play (audit B-19).
+        if mode != .ownOnly, SettingsManager.shared.playbackSourceMode == .ownOnly {
+            resolution = await resolveOwnOnly(track, official: known, excluding: excluded)
         }
         // A platform's own encrypted file (e.g. QQ Music's mflac, Qishui's
         // encrypted MP4, Bodian's mflac): QMC and fast-start Qishui streams
@@ -177,7 +188,9 @@ enum PlaybackSourceResolver {
                 resolution.failure.official = reason
                 resolution.url = nil
                 resolution.data = nil
-                if !Task.isCancelled, mode != .custom {
+                // ownOnly never retries against another source, decryption
+                // failure included.
+                if !Task.isCancelled, mode == .auto || mode == .official {
                     var nextExcluded = excluded
                     if let ownID = AudioSourceID(platform: track.provider) { nextExcluded.insert(ownID) }
                     let retry = await resolveRace(track, official: Official(error: error),
@@ -254,6 +267,38 @@ enum PlaybackSourceResolver {
         failure.sources = replacement.failures
         return Resolution(url: replacement.source?.url, external: replacement.source,
                           attemptedSources: replacement.attemptedSources, failure: failure)
+    }
+
+    /// Only the track's own source (`.ownOnly`). This is the one place the
+    /// mode is enforced for network sources: it never asks another platform
+    /// or a custom source, a known-failed or excluded own source stays
+    /// failed, and the own platform's preview still counts as its own.
+    /// Foreign cached/downloaded copies are sealed in `PlayerService`.
+    private static func resolveOwnOnly(_ track: Track, official known: Official?,
+                                       excluding excluded: Set<AudioSourceID>) async -> Resolution {
+        var failure = PlaybackFailure(platform: platformName(track))
+        let ownID = AudioSourceID(platform: track.provider)
+        if let ownID, excluded.contains(ownID) {
+            failure.official = String(localized: "原平台音源已失败，不再换源")
+            return Resolution(failure: failure, official: known)
+        }
+        let answer: Official
+        if let known {
+            answer = known
+        } else {
+            guard await AudioSourceResolver.enabledPlatforms().contains(track.provider) else {
+                failure.official = String(localized: "这个来源未启用")
+                return Resolution(failure: failure)
+            }
+            answer = await official(track)
+        }
+        let url = answer.data?.url.flatMap { track.playbackURL($0) }
+        failure.official = reason(answer, url: url, track: track)
+        // Like the race's official winner, the own source is not reported as
+        // attempted: a stream that fails to open may be re-asked for a fresh
+        // address from the same source.
+        return Resolution(url: url, data: url == nil ? nil : answer.data,
+                          failure: failure, official: answer)
     }
 
     private enum Candidate: @unchecked Sendable {

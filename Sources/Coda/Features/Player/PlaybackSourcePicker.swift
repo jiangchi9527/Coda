@@ -81,11 +81,9 @@ struct PlaybackSourcePicker: View {
                     }
                     .padding(.vertical, 2)
                 }
-                // Without a custom source the mode has nothing to choose
-                // between; it stays only to undo a third-party-only setting.
-                if hasCustomSources || settings.playbackSourceMode == .custom {
-                    PlaybackSourceModeSection()
-                }
+                // Always shown: 仅原平台 is meaningful with several platforms
+                // even when no custom source is imported.
+                PlaybackSourceModeSection()
                 PlaybackQualitySection()
                 Section {
                     Button { if let best { apply(best) } } label: {
@@ -481,7 +479,7 @@ struct PlaybackSourcePicker: View {
             currentBitrate = Int((Double(bytes) * 8 / duration).rounded())
             return
         }
-        let measured = await PlaybackBitrate.average(of: url, duration: duration)
+        let measured = await PlaybackBitrate.average(of: url, duration: duration, headers: player.currentStreamHeaders)
         guard !Task.isCancelled else { return }
         currentBitrate = measured
     }

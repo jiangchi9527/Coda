@@ -17,6 +17,18 @@ final class NowPlayingManager {
     func attach(to player: PlayerService) {
         self.player = player
         playbackStateCancellables.removeAll()
+        // A Bilibili rename (or local favorite) while playing refreshes
+        // the lock-screen title and like state at once.
+        LocalLibraryStore.shared.$recordsByKey
+            .dropFirst()
+            .sink { [weak player] _ in
+                Task { @MainActor [weak player] in
+                    guard let player, let track = player.currentTrack else { return }
+                    NowPlayingManager.shared.updateMetadata(for: track, duration: player.duration)
+                    NowPlayingManager.shared.refreshLikeState()
+                }
+            }
+            .store(in: &playbackStateCancellables)
         let center = MPRemoteCommandCenter.shared()
 
         center.playCommand.addTarget { [weak player] _ in
@@ -58,7 +70,9 @@ final class NowPlayingManager {
         center.likeCommand.addTarget { [weak player] _ in
             guard let track = player?.currentTrack else { return .noActionableNowPlayingItem }
             Task { @MainActor in
-                await AccountStore.shared.toggleLike(trackID: track.id)
+                // Same routing as the star: Bilibili collects locally,
+                // QQ/NetEase write back to the platform account.
+                await FavoriteActions.toggle(track)
                 NowPlayingManager.shared.refreshLikeState()
             }
             return .success
@@ -131,12 +145,12 @@ final class NowPlayingManager {
             return
         }
         MPRemoteCommandCenter.shared().likeCommand.isActive =
-            AccountStore.shared.isLiked(track.id)
+            FavoriteActions.isFavorited(track)
     }
 
     func updateMetadata(for track: Track, duration: TimeInterval) {
         info = [
-            MPMediaItemPropertyTitle: track.name,
+            MPMediaItemPropertyTitle: track.displayTitle,
             MPMediaItemPropertyArtist: track.artistNames,
             MPMediaItemPropertyAlbumTitle: track.album.name,
             MPMediaItemPropertyPlaybackDuration: duration,

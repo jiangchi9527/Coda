@@ -121,6 +121,11 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable, Sendable {
     case official
     /// Only the imported custom sources.
     case custom
+    /// Only the track's own source: no other platform, no custom source,
+    /// no foreign cached/downloaded copy, and a failure is reported rather
+    /// than retried against another source. Picking a source by hand in
+    /// 音源优选 still works; that is an explicit choice, not a leak.
+    case ownOnly
 
     var id: String { rawValue }
 
@@ -129,6 +134,7 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable, Sendable {
         case .auto: return String(localized: "自动")
         case .official: return String(localized: "官方")
         case .custom: return String(localized: "自定义")
+        case .ownOnly: return String(localized: "仅原平台")
         }
     }
 
@@ -137,11 +143,12 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable, Sendable {
         case .auto: return String(localized: "同时查询所有已启用平台的官方接口与自定义音源，最先返回且满足期望音质的音源用于播放。")
         case .official: return String(localized: "同时查询所有已启用平台的官方接口（含登录与游客状态），最先返回且满足期望音质的平台用于播放。")
         case .custom: return String(localized: "只使用已启用的自定义音源，所有歌曲都从自定义音源获取。")
+        case .ownOnly: return String(localized: "只从歌曲自己的来源播放：不去其他平台或自定义音源找，也不使用其他来源的缓存与下载；原来源播不了就直接报错。")
         }
     }
 
     var usesOfficial: Bool { self != .custom }
-    var usesCustom: Bool { self != .official }
+    var usesCustom: Bool { self == .auto || self == .custom }
 }
 
 /// One stop on the expected-quality slider. Spatial audio is a separate

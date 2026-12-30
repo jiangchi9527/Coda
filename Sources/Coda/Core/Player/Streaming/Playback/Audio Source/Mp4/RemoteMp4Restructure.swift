@@ -27,12 +27,15 @@ final class RemoteMp4Restructure {
 
     private let url: URL
     private let networking: NetworkingClient
+    private let headers: [String: String]
 
     private let mp4Restructure: Mp4Restructure
 
-    init(url: URL, networking: NetworkingClient, restructure: Mp4Restructure = Mp4Restructure()) {
+    init(url: URL, networking: NetworkingClient, headers: [String: String] = [:],
+         restructure: Mp4Restructure = Mp4Restructure()) {
         self.url = url
         self.networking = networking
+        self.headers = headers
         self.audioData = Data()
         self.mp4Restructure = restructure
     }
@@ -138,7 +141,10 @@ final class RemoteMp4Restructure {
         urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
         urlRequest.timeoutInterval = 60
 
-        urlRequest.addValue("*/*", forHTTPHeaderField: "Accept")
+        for (field, value) in headers { urlRequest.setValue(value, forHTTPHeaderField: field) }
+        if urlRequest.value(forHTTPHeaderField: "Accept") == nil {
+            urlRequest.addValue("*/*", forHTTPHeaderField: "Accept")
+        }
         urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
         urlRequest.addValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
         return urlRequest

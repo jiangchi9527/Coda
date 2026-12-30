@@ -328,7 +328,7 @@ enum AlternativeLyricsAPI {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await BoundedNetworking.data(session: BoundedNetworking.session(timeout: 18), request: request, limit: 4 * 1024 * 1024)
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else { throw Failure.invalidResponse }
         if http.statusCode == 404 { throw Failure.noMatch }

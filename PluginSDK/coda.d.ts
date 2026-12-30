@@ -168,6 +168,17 @@ export interface AudioSource {
   durationMs?: number;
   /** The file is encrypted; Coda decrypts it while playing (`coda.decrypt.schemes()`). */
   encryption?: { scheme: 'qmc' | 'qishui'; key: string };
+  /**
+   * Request headers the stream address needs (e.g. Bilibili's CDN answers
+   * 403 without `Referer`). Only an allowlist is honoured — `Referer`,
+   * `User-Agent`, `Origin`, `Accept`, `Accept-Language` and `X-` headers;
+   * `Host`, `Cookie`, `Authorization`, framing headers and anything with
+   * control characters are dropped. They travel with playback, prefetch
+   * and downloads of this address, and nowhere else.
+   */
+  headers?: Record<string, string>;
+  /** Shorthand for a `User-Agent` entry in `headers`. */
+  userAgent?: string;
 }
 
 export interface QualityOption { quality: Quality; title?: string; restriction?: string; actual?: Quality }
@@ -426,7 +437,7 @@ export interface CodaResponse {
   json(): Promise<any>;
 }
 
-export interface Cookie { name: string; value: string; domain: string; path?: string; expires?: number }
+export interface Cookie { name: string; value: string; domain: string; path?: string; expires?: number; secure?: boolean }
 export interface Multipart { readonly __codaMultipart: true }
 
 export interface CipherOptions {
@@ -456,6 +467,7 @@ export interface Coda {
     cookies: {
       list(domain?: string): Cookie[];
       get(name: string, domain?: string): Cookie | null;
+      /** Throws when the cookie is refused (domain too broad, public suffix, Secure over http). */
       set(cookie: Cookie): void;
       remove(name?: string, domain?: string): void;
       clear(): void;
@@ -525,6 +537,7 @@ export interface Coda {
     openWebSession(options: { url: string; title?: string; userAgent?: string; cookies?: Cookie[]; finish: { cookie?: string | string[]; urlPrefix?: string | string[]; button?: string } }): Promise<{ url: string; cookies: Cookie[] }>;
     /** A background web page in its own cookie jar (needs `ui.web`; `url` and `fetchHosts` must be in `hosts`). */
     openPage(options: { url: string; userAgent?: string; fetchHosts?: string[] }): Promise<WebPage>;
+    /** Needs the `ui.web` permission; public http/https only. */
     openExternal(url: string): Promise<void>;
     toast(text: string): void;
   };

@@ -58,11 +58,10 @@ enum AudioQualityCheck {
     /// its first 42 bytes.
     static func remoteProbe(url address: String, session: URLSession,
                             bitrate: Double? = nil) async -> (tier: AudioQuality?, channels: Int?)? {
-        guard let url = URL(string: address), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-              url.host != nil else { return nil }
+        guard let url = URL(string: address), NetworkAddressGuard.isPublicHTTP(url) else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 5)
         request.setValue("bytes=0-41", forHTTPHeaderField: "Range")
-        guard let (bytes, response) = try? await session.bytes(for: request),
+        guard let (bytes, response) = try? await session.bytes(for: request, delegate: PublicRedirectDelegate()),
               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
         var header = Data()
         do {

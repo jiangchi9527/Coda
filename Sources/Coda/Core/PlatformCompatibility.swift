@@ -53,6 +53,11 @@ public enum Platform {
         NSPasteboard.general.setString(string, forType: .string)
     }
 
+    /// Credentials: macOS pasteboard has no expiry; the caller warns.
+    public static func copySensitiveToPasteboard(string: String) {
+        copyToPasteboard(string: string)
+    }
+
     public static var windowBackgroundColor: Color {
         Color(nsColor: .windowBackgroundColor)
     }
@@ -109,6 +114,14 @@ public enum Platform {
 
     public static func copyToPasteboard(string: String) {
         UIPasteboard.general.string = string
+    }
+
+    /// Credentials: this device only, expires in two minutes (B-17).
+    public static func copySensitiveToPasteboard(string: String) {
+        UIPasteboard.general.setItems(
+            [[UIPasteboard.typeAutomatic: string]],
+            options: [.localOnly: true,
+                      .expirationDate: Date().addingTimeInterval(120)])
     }
 
     public static var windowBackgroundColor: Color {

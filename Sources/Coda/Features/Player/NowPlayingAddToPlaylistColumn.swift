@@ -33,6 +33,7 @@ struct AddToPlaylistContent: View {
     /// Platforms whose search found no acceptable match.
     @State private var unmatched: Set<MusicProvider> = []
     @ObservedObject private var mode = AggregateMode.shared
+    @ObservedObject private var localLibrary = LocalLibraryStore.shared
 
     private var foreground: Color { isPlayerPanel ? .white : .primary }
     private var secondaryForeground: Color { isPlayerPanel ? .white.opacity(0.6) : .secondary }
@@ -43,7 +44,10 @@ struct AddToPlaylistContent: View {
     private var provider: MusicProvider { account.provider(for: track) }
 
     /// Every signed-in platform that can save songs, the song's own first.
+    /// A MusicFree song (Bilibili) is collected locally only: no platform
+    /// sections, and no cross-platform matching is ever attempted for it.
     private var platforms: [MusicProvider] {
+        guard !provider.isMusicFree else { return [] }
         let all = mode.providers.filter { $0.supportsFavoriteChanges || $0.supports(.playlistTrackAddition) }
         return all.filter { $0 == provider } + all.filter { $0 != provider }
     }
@@ -66,7 +70,10 @@ struct AddToPlaylistContent: View {
     }
 
     private func showsLikedRow(on platform: MusicProvider) -> Bool {
-        platform.supportsFavoriteChanges
+        // The song's own platform is covered by the unified favorite
+        // row; a second row with different semantics only misleads
+        // (audit C-10). Other platforms keep their matched-copy row.
+        platform != provider && platform.supportsFavoriteChanges
             && (query.isEmpty || likedName(on: platform).localizedStandardContains(query))
     }
 
@@ -128,14 +135,24 @@ struct AddToPlaylistContent: View {
 
             ScrollView(showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 0) {
+                    // The unified favorite row is always first and always
+                    // available: Bilibili collects locally with no login
+                    // and no matching; QQ/NetEase write back to the
+                    // platform account (pending until login).
+                    favoriteRow
+                    Divider().overlay(separator)
+                    if LocalLibraryStore.shared.canRename(track) {
+                        renameRow
+                        Divider().overlay(separator)
+                    }
                     if let createPlatform {
                         creationEditor(on: createPlatform)
                         Divider().overlay(separator)
                     }
-                    if platforms.isEmpty {
-                        Text("登录音乐平台后即可收藏歌曲")
+                    if platforms.isEmpty, !provider.isMusicFree {
+                        Text("登录音乐平台后，还可以收藏到平台歌单")
                             .foregroundStyle(secondaryForeground)
-                            .frame(maxWidth: .infinity, minHeight: 100)
+                            .frame(maxWidth: .infinity, minHeight: 60)
                     }
                     ForEach(platforms, id: \.self) { platform in
                         platformSection(platform)
@@ -317,7 +334,7 @@ struct AddToPlaylistContent: View {
 
     /// Tapping toggles 「我喜欢」, the same as the old heart button did.
     private func likedRow(on platform: MusicProvider) -> some View {
-        let contains = targetID(on: platform).map { account.isLiked($0) } ?? false
+        let contains = targetID(on: platform).map { account.isLiked($0, on: platform) } ?? false
         let liked = likedPlaylist(on: platform)
         return Button { toggleLiked(on: platform) } label: {
             row(name: likedName(on: platform),
@@ -336,6 +353,70 @@ struct AddToPlaylistContent: View {
         }
         .accessibilityIdentifier("collectLikedPlaylist-\(platform.rawValue)")
         .accessibilityValue(contains ? "已包含这首歌" : "未收藏")
+    }
+
+    /// The unified favorite toggle; its detail line says where the
+    /// favorite lives for this song's source, so the state is never
+    /// only a color or a checkmark.
+    private var favoriteRow: some View {
+        let favorited = FavoriteActions.isFavorited(track)
+        // Three honest states (audit C-13): pending, synced, local.
+        let detail: String = switch FavoriteActions.status(of: track) {
+        case .synced:
+            String(localized: "已同步到\(provider.name)「我喜欢」")
+        case .pendingWriteBack:
+            account.isDisabledWithAccount(provider)
+                ? String(localized: "已存本地，启用\(provider.name)账号后自动同步到「我喜欢」")
+                : String(localized: "已存本地，登录\(provider.name)后自动同步到「我喜欢」")
+        case .localOnly:
+            String(localized: "已保存在这台设备，尚未同步到\(provider.name)「我喜欢」")
+        case .notFavorited:
+            switch FavoriteActions.route(for: track) {
+            case .localOnly:
+                String(localized: "保存在这台设备，不需要登录")
+            case .writeBack(let pendingLogin):
+                pendingLogin
+                    ? String(localized: "先存本地，登录\(provider.name)后自动同步到「我喜欢」")
+                    : String(localized: "同步到\(provider.name)「我喜欢」")
+            }
+        }
+        return Button {
+            Task { @MainActor in
+                await FavoriteActions.toggle(track)
+                onClose()
+            }
+        } label: {
+            row(name: String(localized: "收藏"), detail: detail, contains: favorited) {
+                Image(systemName: favorited ? "heart.fill" : "heart")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.accent)
+            }
+        }
+        .accessibilityIdentifier("collectFavorite")
+        .accessibilityValue(favorited ? "已收藏" : "未收藏")
+    }
+
+    /// Bilibili MusicFree only; other sources never see this row.
+    private var renameRow: some View {
+        Button {
+            onClose()
+            RenameTrackPresenter.shared.track = track
+        } label: {
+            row(name: String(localized: "改显示名"),
+                detail: localLibrary.customTitle(for: track) != nil
+                    ? String(localized: "当前显示：\(track.displayTitle)")
+                    : String(localized: "给这首 B站歌曲起个好认的名字"),
+                contains: false) {
+                Image(systemName: "pencil")
+                    .font(.system(size: 20))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.secondary)
+            }
+        }
+        .accessibilityIdentifier("renameTrack")
     }
 
     private func playlistRow(_ playlist: PlaylistSummary, on platform: MusicProvider) -> some View {
@@ -423,10 +504,10 @@ struct AddToPlaylistContent: View {
     private func toggleLiked(on platform: MusicProvider) {
         let name = likedName(on: platform)
         perform(on: platform) { target in
-            let wasLiked = account.isLiked(target.id)
-            await account.toggleLike(trackID: target.id)
+            let wasLiked = account.isLiked(target.id, on: platform)
+            await account.toggleLike(trackID: target.id, provider: platform)
             // toggleLike reports its own failures; only confirm a real change.
-            guard account.isLiked(target.id) != wasLiked else { return }
+            guard account.isLiked(target.id, on: platform) != wasLiked else { return }
             ToastCenter.shared.show(wasLiked ? "已从「\(name)」中移除" : "已收藏到「\(name)」")
             onClose()
         }

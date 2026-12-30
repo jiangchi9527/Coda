@@ -125,12 +125,20 @@ enum OfflineQueueSelector {
     /// The first upcoming song that is on this device: downloaded, or else
     /// held by the song cache.
     static func firstAvailable(_ candidates: [PlaybackQueueCandidate], quality: String,
-                               store: OfflineStore, isCached: (Int) async -> Bool) async throws -> OfflineQueueSelection? {
+                               store: OfflineStore,
+                               acceptsDownload: (Track, OfflineAudioIdentity) -> Bool = { _, _ in true },
+                               isCached: (Int) async -> Bool) async throws -> OfflineQueueSelection? {
         for (skipped, candidate) in candidates.enumerated() {
             try Task.checkCancellation()
             if let lease = try await store.acquire(accountScope: DownloadManager.scope, trackID: candidate.track.id, preferredQuality: quality) {
                 if Task.isCancelled { try? await store.release(lease); throw CancellationError() }
-                return .init(candidate: candidate, lease: lease, skipped: skipped)
+                // `.ownOnly`: a foreign download does not make the song
+                // available; keep looking (the cache check below is sealed
+                // the same way by the caller).
+                if acceptsDownload(candidate.track, lease.descriptor.identity) {
+                    return .init(candidate: candidate, lease: lease, skipped: skipped)
+                }
+                try? await store.release(lease)
             }
             if await isCached(candidate.track.id) { return .init(candidate: candidate, lease: nil, skipped: skipped) }
         }

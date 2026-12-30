@@ -1477,6 +1477,7 @@ private struct ActiveKaraokeLyricText: View {
 // MARK: - Track info row
 
 private struct NowPlayingTrackInfoRow: View {
+    @ObservedObject private var localLibrary = LocalLibraryStore.shared
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @Environment(\.playlistPanelSelected) private var playlistPanelSelected
@@ -1545,7 +1546,7 @@ private struct NowPlayingTrackInfoRow: View {
     ) -> some View {
         VStack(alignment: alignment, spacing: usesPortraitHeaderSizing ? 2 : Theme.Spacing.tight) {
             HStack(spacing: 6) {
-                Text(player.currentTrack?.name ?? "")
+                Text(player.currentTrack?.displayTitle ?? "")
                     .font(titleFont)
                     .foregroundStyle(.white)
                     .lineLimit(1)
@@ -1688,6 +1689,7 @@ struct NowPlayingTrackMoreMenu: View {
         Divider()
         SleepTimerMenu(player: player)
         #endif
+        renameMenuItem
         Divider()
         if track.album.id != 0 {
             let album = track.album
@@ -1735,7 +1737,23 @@ struct NowPlayingTrackMoreMenu: View {
         }
 
         Divider()
+        renameMenuItem
         TrackDownloadActions(track: track, showsIcons: true)
+    }
+
+    /// Bilibili MusicFree only; other sources get no rename entry.
+    @ViewBuilder
+    private var renameMenuItem: some View {
+        if LocalLibraryStore.shared.canRename(track) {
+            Button {
+                RenameTrackPresenter.shared.track = track
+                #if os(macOS)
+                showsMorePopover = false
+                #endif
+            } label: {
+                Label("改显示名…", systemImage: "pencil")
+            }
+        }
     }
 
     @ViewBuilder

@@ -268,32 +268,104 @@ final class SearchViewModel: ObservableObject {
 /// the merged results and one per platform while aggregating.
 @MainActor
 final class SearchSession: ObservableObject {
+    /// Which sources a search asks: everything merged, only the Coda-native
+    /// sources, only the MusicFree (`mf.*`) sources, or one platform. The
+    /// choice persists; an empty scope stays empty (the page shows an empty
+    /// state) instead of silently falling back to the merged search.
     enum Scope: Hashable {
         case all
+        case codaOnly
+        case musicFreeOnly
         case platform(MusicProvider)
 
         var title: String {
             switch self {
             case .all: return String(localized: "综合")
+            case .codaOnly: return "Coda"
+            case .musicFreeOnly: return "MusicFree"
             case .platform(let provider): return provider.shortName
+            }
+        }
+
+        /// The providers this scope searches, out of the enabled search
+        /// providers. A disabled single platform yields none, on purpose.
+        func providers(in enabled: [MusicProvider]) -> [MusicProvider] {
+            switch self {
+            case .all: return enabled
+            case .codaOnly: return enabled.filter { !$0.isMusicFree }
+            case .musicFreeOnly: return enabled.filter(\.isMusicFree)
+            case .platform(let provider): return enabled.contains(provider) ? [provider] : []
+            }
+        }
+
+        var storageValue: String {
+            switch self {
+            case .all: return "all"
+            case .codaOnly: return "coda"
+            case .musicFreeOnly: return "musicfree"
+            case .platform(let provider): return "platform:" + provider.rawValue
+            }
+        }
+
+        init?(storageValue: String) {
+            switch storageValue {
+            case "all": self = .all
+            case "coda": self = .codaOnly
+            case "musicfree": self = .musicFreeOnly
+            default:
+                guard storageValue.hasPrefix("platform:"),
+                      let provider = MusicProvider(rawValue: String(storageValue.dropFirst("platform:".count)))
+                else { return nil }
+                self = .platform(provider)
             }
         }
     }
 
-    @Published var scope: Scope = .all
-    let aggregate = AggregateSearch()
+    private static let scopeKey = "search.scope"
+
+    /// Read by the aggregate's provider closure, which is built before the
+    /// session itself exists.
+    private final class ScopeBox {
+        var scope: Scope = .all
+    }
+
+    private let scopeBox = ScopeBox()
+
+    @Published var scope: Scope {
+        didSet {
+            guard scope != oldValue else { return }
+            scopeBox.scope = scope
+            UserDefaults.standard.set(scope.storageValue, forKey: Self.scopeKey)
+            retryMerged()
+        }
+    }
+    let aggregate: AggregateSearch
     private let single: SearchViewModel
     private let merged: SearchViewModel
     private var platforms: [MusicProvider: SearchViewModel] = [:]
     private var query: String
 
-    init(query: String) {
+    init(query: String, scope: Scope? = nil) {
         self.query = query
+        let restored = scope ?? UserDefaults.standard.string(forKey: Self.scopeKey)
+            .flatMap(Scope.init(storageValue:)) ?? .all
+        self.scope = restored
+        scopeBox.scope = restored
+        let box = scopeBox
+        aggregate = AggregateSearch(providers: {
+            box.scope.providers(in: AggregateMode.shared.searchProviders)
+        })
         single = SearchViewModel(query: query)
         let aggregate = aggregate
         merged = SearchViewModel(query: query, supports: { feature in
-            AggregateMode.shared.searchProviders.contains { $0.supports(feature) }
+            box.scope.providers(in: AggregateMode.shared.searchProviders)
+                .contains { $0.supports(feature) }
         }, search: { try await aggregate.search($0, $1, $2, $3) })
+    }
+
+    /// Providers the current scope would search right now.
+    var scopedProviders: [MusicProvider] {
+        scope.providers(in: AggregateMode.shared.searchProviders)
     }
 
     func model(aggregating: Bool) -> SearchViewModel {
@@ -313,9 +385,9 @@ final class SearchSession: ObservableObject {
     }
 
     /// The platform order changed: every merged result may be out of date.
+    /// The scope itself is kept even when it now names nothing enabled; the
+    /// page shows that as an empty state rather than switching scopes.
     func platformsChanged(to providers: [MusicProvider]) {
-        if case .platform(let provider) = scope, !providers.contains(provider) { scope = .all }
-        platforms = platforms.filter { providers.contains($0.key) }
         retryMerged()
     }
 
@@ -478,12 +550,19 @@ struct SearchView: View {
                     let aggregating = !mode.searchProviders.isEmpty
                     let model = session.model(aggregating: aggregating)
                     if aggregating { scopePicker } else { SearchTabPicker(model: model) }
-                    SearchResultsView(model: model, query: searchText,
-                                      merged: aggregating && session.scope == .all ? session : nil,
-                                      providers: mode.searchProviders,
-                                      source: resultsSource(aggregating: aggregating))
-                        .id(aggregating ? session.scope.title : "")
-                        .contentCrossfade(on: session.scope)
+                    if aggregating, session.scopedProviders.isEmpty {
+                        // The chosen scope names nothing enabled: say so
+                        // instead of quietly searching everything.
+                        emptyScopeState
+                            .frame(minHeight: 300)
+                    } else {
+                        SearchResultsView(model: model, query: searchText,
+                                          merged: aggregating && !isPlatformScope ? session : nil,
+                                          providers: aggregating ? session.scopedProviders : mode.searchProviders,
+                                          source: resultsSource(aggregating: aggregating))
+                            .id(aggregating ? session.scope.storageValue : "")
+                            .contentCrossfade(on: session.scope)
+                    }
                 } else {
                     // 探索 has no separate 精选 page in any layout: browse here.
                     ExploreShelves()
@@ -520,10 +599,30 @@ struct SearchView: View {
         .animation(.easeOut(duration: 0.2), value: searchKeywords)
     }
 
+    private var isPlatformScope: Bool {
+        if case .platform = session.scope { return true }
+        return false
+    }
+
+    @ViewBuilder
+    private var emptyScopeState: some View {
+        switch session.scope {
+        case .musicFreeOnly:
+            EmptyStateView(icon: "music.note.list", title: "没有启用的 MusicFree 插件",
+                           subtitle: "当前只搜 MusicFree 来源；安装并启用 MusicFree 插件后这里才有结果，不会自动改搜综合。")
+        case .codaOnly:
+            EmptyStateView(icon: "magnifyingglass", title: "没有启用的 Coda 来源",
+                           subtitle: "当前只搜 Coda 来源，不会自动改搜综合。")
+        case .platform:
+            EmptyStateView(icon: "magnifyingglass", title: "这个来源未启用",
+                           subtitle: "当前只搜这个来源；启用它或切换搜索范围后才有结果，不会自动改搜综合。")
+        case .all:
+            EmptyStateView(icon: "magnifyingglass", title: "没有可搜索的来源")
+        }
+    }
+
     private func resultsSource(aggregating: Bool) -> SearchKindRoute.Source {
-        guard aggregating else { return .current }
-        if case .platform(let provider) = session.scope { return .platform(provider) }
-        return .merged
+        aggregating ? .scoped(session.scope) : .current
     }
 
     /// End text input before replacing the query: an active iPad input
@@ -537,6 +636,8 @@ struct SearchView: View {
     private var scopePicker: some View {
         Picker("", selection: $session.scope) {
             Text("综合").tag(SearchSession.Scope.all)
+            Text("Coda").tag(SearchSession.Scope.codaOnly)
+            Text("MusicFree").tag(SearchSession.Scope.musicFreeOnly)
             ForEach(mode.searchProviders) { provider in
                 Text(provider.shortName).tag(SearchSession.Scope.platform(provider))
             }
@@ -544,6 +645,9 @@ struct SearchView: View {
         .pickerStyle(.segmented)
         .labelsHidden()
         .padding(.horizontal, Theme.Layout.contentInset)
+        // Sits directly above the result shelves; on iOS 16 the expanded
+        // horizontal scroller would otherwise swallow its taps (AGENTS.md).
+        .aboveHorizontalScroller()
         .accessibilityIdentifier("searchScopePicker")
     }
 }
@@ -569,9 +673,8 @@ struct SearchKindRoute: Hashable {
     enum Source: Hashable {
         /// The active platform outside aggregate mode.
         case current
-        /// Every searched platform merged.
-        case merged
-        case platform(MusicProvider)
+        /// The search scope the mixed results were showing.
+        case scoped(SearchSession.Scope)
     }
 
     let query: String
@@ -590,10 +693,17 @@ struct SearchKindView: View {
     }
 
     private static func makeSession(_ route: SearchKindRoute) -> SearchSession {
-        let session = SearchSession(query: route.query)
-        if case .platform(let provider) = route.source { session.scope = .platform(provider) }
+        // The route's scope is for this page only; it must not overwrite the
+        // persisted scope choice, so it goes through the initializer.
+        let scope: SearchSession.Scope? = if case .scoped(let scope) = route.source { scope } else { nil }
+        let session = SearchSession(query: route.query, scope: scope)
         session.model(aggregating: route.source != .current).tab = route.kind
         return session
+    }
+
+    private var isMerged: Bool {
+        if case .scoped(let scope) = route.source, case .platform = scope { return false }
+        return route.source != .current
     }
 
     var body: some View {
@@ -601,8 +711,8 @@ struct SearchKindView: View {
             VStack(alignment: .leading, spacing: 0) {
                 SearchResultsView(model: session.model(aggregating: route.source != .current),
                                   query: route.query,
-                                  merged: route.source == .merged ? session : nil,
-                                  providers: mode.searchProviders,
+                                  merged: isMerged ? session : nil,
+                                  providers: session.scopedProviders,
                                   source: route.source)
                 PlayerClearanceSpacer()
             }
@@ -624,6 +734,7 @@ private struct SearchResultsView: View {
     let source: SearchKindRoute.Source
     private var phoneLayout = PhonePageLayout()
     @ObservedObject private var aggregate: AggregateSearch
+    @ObservedObject private var localLibrary = LocalLibraryStore.shared
     @Environment(\.openDestination) private var openDestination
 
     init(model: SearchViewModel, query: String, merged: SearchSession?, providers: [MusicProvider],
@@ -653,9 +764,12 @@ private struct SearchResultsView: View {
         VStack(alignment: .leading, spacing: model.tab == .all ? HomeLayout.sectionSpacing : 0) {
             if merged != nil, !aggregate.failedProviders.isEmpty, model.errorMessage == nil { failureNotice }
             if let error = model.errorMessage {
+                // Local favorites do not wait for the network (C-11).
+                if model.tab == .all || model.tab == .songs { localFavoritesSection }
                 ErrorStateView(message: error) { Task { await model.load(tab: model.tab) } }
                     .frame(minHeight: 300)
             } else if isPending {
+                if model.tab == .all || model.tab == .songs { localFavoritesSection }
                 if model.tab == .all || model.tab == .songs {
                     VStack(alignment: .leading, spacing: HomeLayout.songHeaderSpacing) {
                         if model.tab == .all { songsHeader }
@@ -740,10 +854,30 @@ private struct SearchResultsView: View {
         }
     }
 
+    /// Favorites kept on this device matching the query, by custom name
+    /// or original title alike. Local results never wait for the network
+    /// and are shown above platform results.
+    @ViewBuilder
+    private var localFavoritesSection: some View {
+        // The local section obeys the same scope as the network
+        // results (audit C-11): Coda-only never shows Bilibili cards.
+        let scoped = Set(providers.map(\.rawValue))
+        let matches = localLibrary.searchFavorites(query).filter { scoped.contains($0.plugin) }
+        if !matches.isEmpty {
+            VStack(alignment: .leading, spacing: HomeLayout.songHeaderSpacing) {
+                SectionHeader(title: "本地收藏")
+                    .frame(minHeight: HomeLayout.songHeaderHeight)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                MusicTrackPanel(tracks: matches.prefix(20).map(\.track))
+            }
+        }
+    }
+
     @ViewBuilder
     private var tabContent: some View {
         switch model.tab {
         case .all:
+            localFavoritesSection
             if !model.songs.isEmpty {
                 VStack(alignment: .leading, spacing: HomeLayout.songHeaderSpacing) {
                     songsHeader
@@ -777,11 +911,12 @@ private struct SearchResultsView: View {
                     playlistCards(model.playlists.prefix(visibleCount))
                 }
             }
-            if currentEmpty, !model.isLoading {
+            if currentEmpty, !model.isLoading, localLibrary.searchFavorites(query).isEmpty {
                 EmptyStateView(icon: "magnifyingglass", title: "没有找到相关结果")
                     .frame(minHeight: 300)
             }
         case .songs:
+            localFavoritesSection
             songResults(model.songs)
             songPageFooter
         case .artists:

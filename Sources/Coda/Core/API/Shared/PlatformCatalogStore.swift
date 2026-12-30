@@ -29,8 +29,32 @@ final class PlatformCatalogStore {
 
     private nonisolated static func readCatalog(at url: URL) -> Catalog {
         guard let data = try? Data(contentsOf: url),
-              let saved = try? JSONDecoder().decode(Catalog.self, from: data) else { return Catalog() }
+              var saved = try? JSONDecoder().decode(Catalog.self, from: data) else { return Catalog() }
+        // Older catalogs may hold uncleaned plugin data (audit C-03).
+        saved.songs = saved.songs.mapValues(cleaned)
+        saved.playlists = saved.playlists.mapValues(cleaned)
         return saved
+    }
+
+    /// The copy kept on disk: credential-shaped plugin data stripped,
+    /// legacy signature fields dropped (audit C-03).
+    nonisolated static func cleaned(_ song: ProviderSong) -> ProviderSong {
+        switch song.reference {
+        case .plugin(let source, let data):
+            return song.with(reference: .plugin(source, PluginDataSanitizer.cleaned(data)))
+        case .bodian(var bodian):
+            bodian?.freeSign = nil
+            return song.with(reference: .bodian(bodian))
+        default:
+            return song
+        }
+    }
+
+    nonisolated static func cleaned(_ playlist: ProviderPlaylist) -> ProviderPlaylist {
+        guard case .plugin(let source, let data) = playlist.reference else { return playlist }
+        var copy = playlist
+        copy.reference = .plugin(source, PluginDataSanitizer.cleaned(data))
+        return copy
     }
 
     func prepareCatalog() async {
@@ -120,6 +144,12 @@ final class PlatformCatalogStore {
             do {
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+                // The catalog mirrors plugin data; keep it out of
+                // device backups like the local library (audit C-03).
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                var mutable = url
+                try? mutable.setResourceValues(values)
             } catch { /* Metadata can be rehydrated from a Track or the next service response. */ }
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -143,7 +173,7 @@ final class PlatformCatalogStore {
         let id = Self.identifier(provider: provider, kind: isCloud ? "cloud" : "song", value: cloud.map { "\($0.ownerID):\($0.fileID):\(value)" } ?? value)
         let mapping = provider.platform as? any PlatformSongCatalog
         mapping?.registerReferences(of: song)
-        let changed = put(Self.preferredPlaybackMetadata(cached: catalog.songs[id], incoming: song), \.songs, id)
+        let changed = put(Self.cleaned(Self.preferredPlaybackMetadata(cached: catalog.songs[id], incoming: song)), \.songs, id)
         let names = (artists: [ArtistRef(id: 0, name: song.artists)],
                      album: AlbumRef(id: 0, name: song.album, picUrl: song.coverURL?.absoluteString ?? ""))
         let credits = mapping?.credits(of: song, names: names) ?? Self.defaultCredits(of: song, names: names)
@@ -200,7 +230,7 @@ final class PlatformCatalogStore {
     func restore(_ track: Track) {
         guard let song = track.platformSong else { return }
         (source(song.source).platform as? any PlatformSongCatalog)?.registerReferences(of: song)
-        catalog.songs[track.id] = Self.preferredPlaybackMetadata(cached: catalog.songs[track.id], incoming: song)
+        catalog.songs[track.id] = Self.cleaned(Self.preferredPlaybackMetadata(cached: catalog.songs[track.id], incoming: song))
     }
 
     static func preferredPlaybackMetadata(cached: ProviderSong?, incoming: ProviderSong) -> ProviderSong {
@@ -252,6 +282,7 @@ final class PlatformCatalogStore {
         // The catalog is shared across accounts. Subscription state belongs to
         // the active library and must never be restored from this metadata.
         if item.source == .qishui || item.source == .bodian { metadata.isSubscribed = nil }
+        metadata = Self.cleaned(metadata)
         var changed = put(metadata, \.playlists, id)
         if chart { changed = catalog.charts.insert(id).inserted || changed }
         if changed { persist() }
@@ -569,7 +600,9 @@ final class PlatformCatalogStore {
             object["br"] = stream.bitrate
             object["size"] = stream.size
             object["type"] = stream.format
-            result.append(try Self.decode(SongURLData.self, object))
+            var data = try Self.decode(SongURLData.self, object)
+            data.headers = stream.headers
+            result.append(data)
         }
         return result
     }

@@ -125,7 +125,8 @@ final class AutoMixDeckTransitionController {
         let ready = await deck.load(
             source.url, identifier: identifier, startAt: plan.incomingStartTime,
             bufferDuration: source.bufferDuration,
-            startTimeout: source.url.isFileURL ? nil : StreamAttempts.noDataTimeout
+            startTimeout: source.url.isFileURL ? nil : StreamAttempts.noDataTimeout,
+            headers: source.headers
         )
         guard generation == preparationGeneration,
               !Task.isCancelled, activeTransition == nil else { return }

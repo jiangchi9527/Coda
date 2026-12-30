@@ -173,6 +173,9 @@ struct MotionCoverFetcher: Sendable {
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 120
         configuration.allowsConstrainedNetworkAccess = false
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
         configuration.httpAdditionalHeaders = ["User-Agent": userAgent]
         return URLSession(configuration: configuration)
     }()
@@ -191,7 +194,8 @@ struct MotionCoverFetcher: Sendable {
             let code = await Self.storefront.code
             var address = URLComponents(string: "https://music.apple.com/\(code)/\(path)")!
             if !query.isEmpty { address.queryItems = query }
-            let (data, response) = try await session.data(from: address.url!)
+            let (data, response) = try await BoundedNetworking.data(
+                session: session, request: URLRequest(url: address.url!), limit: 8 * 1024 * 1024)
             guard let http = response as? HTTPURLResponse else { throw MotionCoverStore.Failure.badResponse }
             if http.statusCode == 404 { return "" }
             guard (200..<300).contains(http.statusCode) else { throw MotionCoverStore.Failure.badResponse }
@@ -216,7 +220,9 @@ struct MotionCoverFetcher: Sendable {
             throw MotionCoverStore.Failure.unusablePlaylist
         }
         guard media.length <= MotionCoverStore.maximumFileBytes else { throw MotionCoverStore.Failure.tooLarge }
-        let (file, response) = try await session.download(from: media.url)
+        guard NetworkAddressGuard.isPublicHTTP(media.url) else { throw MotionCoverStore.Failure.badResponse }
+        let (file, response) = try await BoundedNetworking.download(
+            session: session, request: URLRequest(url: media.url), limit: media.length)
         defer { try? FileManager.default.removeItem(at: file) }
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value
         guard (response as? HTTPURLResponse)?.statusCode == 200, size == media.length else { throw MotionCoverStore.Failure.badResponse }
@@ -226,7 +232,9 @@ struct MotionCoverFetcher: Sendable {
     }
 
     private func text(_ url: URL) async throws -> String {
-        let (data, response) = try await session.data(from: url)
+        guard NetworkAddressGuard.isPublicHTTP(url) else { throw MotionCoverStore.Failure.badResponse }
+        let (data, response) = try await BoundedNetworking.data(
+            session: session, request: URLRequest(url: url), limit: 2 * 1024 * 1024)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw MotionCoverStore.Failure.badResponse }
         return String(decoding: data, as: UTF8.self)
     }

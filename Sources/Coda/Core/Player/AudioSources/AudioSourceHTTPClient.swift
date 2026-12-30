@@ -68,7 +68,7 @@ struct AudioSourceClient {
     ) async throws -> Data {
         let startedAt = Date()
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await BoundedNetworking.data(session: session, request: request, limit: 16 * 1024 * 1024)
             guard let httpResponse = response as? HTTPURLResponse else {
                 logFailure(source: source, operation: operation, url: request.url, detail: "non-http", startedAt: startedAt)
                 throw AudioSourceError.invalidResponse

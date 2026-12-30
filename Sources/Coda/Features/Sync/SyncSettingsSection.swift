@@ -35,6 +35,14 @@ struct SyncSettingsSection: View {
             choice("同步插件", detail: "在一台设备上安装、卸载或停用，其他设备会跟着改变。关闭只影响本机：已安装的插件会保留", isOn: sync.includesPlugins) { sync.setIncludesPlugins($0) }
             if sync.connected {
                 waitingPlugins
+                if plugins.trustsSyncedPlugins {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+                        Text("已信任其他设备同步的插件：它们会在本机自动启用。")
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                        Button("撤销自动启用信任", role: .destructive) { plugins.revokeSyncedTrust() }
+                    }
+                }
                 manualButton("立即上传", systemImage: "icloud.and.arrow.up", activity: .upload, done: "已上传到 iCloud") {
                     await sync.uploadNow()
                 }

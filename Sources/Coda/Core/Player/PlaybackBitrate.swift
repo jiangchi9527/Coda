@@ -14,19 +14,24 @@ enum PlaybackBitrate {
     }()
 
     /// Bits per second, or nil when the size or duration is unknown.
-    static func average(of url: URL, duration: TimeInterval) async -> Int? {
-        guard duration > 0, let bytes = await byteCount(of: url), bytes > 0 else { return nil }
+    static func average(of url: URL, duration: TimeInterval, headers: [String: String] = [:]) async -> Int? {
+        guard duration > 0, let bytes = await byteCount(of: url, headers: headers), bytes > 0 else { return nil }
         return Int((Double(bytes) * 8 / duration).rounded())
     }
 
-    static func byteCount(of url: URL) async -> Int64? {
+    static func byteCount(of url: URL, headers: [String: String] = [:]) async -> Int64? {
         if url.isFileURL {
             return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
         }
         var request = URLRequest(url: ContentDecryption.remote(url))
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
         request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
-        guard let (bytes, response) = try? await session.bytes(for: request) else { return nil }
+        if request.value(forHTTPHeaderField: "User-Agent") == nil {
+            request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
+        }
+        guard NetworkAddressGuard.isPublicHTTP(ContentDecryption.remote(url)),
+              let (bytes, response) = try? await session.bytes(for: request, delegate: PublicRedirectDelegate())
+        else { return nil }
         // Only the headers are wanted, even from a server that ignores the range.
         bytes.task.cancel()
         guard let http = response as? HTTPURLResponse else { return nil }

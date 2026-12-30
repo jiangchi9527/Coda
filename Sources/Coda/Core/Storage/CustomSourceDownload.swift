@@ -30,7 +30,7 @@ enum CustomSourceDownload {
             throw AudioSourceMiss.noStream(reason)
         case .found(let winner):
             return try await resource(track: track, url: winner.url, reported: winner.quality, wanted: quality,
-                                      accountScope: accountScope)
+                                      headers: winner.headers, accountScope: accountScope)
         }
     }
 
@@ -48,7 +48,7 @@ enum CustomSourceDownload {
         if let known = await CustomSourceResults.shared.found(query, pin), known.reached {
             do {
                 return try await resource(track: track, url: known.stream.url, reported: nil, wanted: wanted,
-                                          token: pin.token, accountScope: accountScope)
+                                          token: pin.token, headers: known.stream.headers, accountScope: accountScope)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -59,14 +59,15 @@ enum CustomSourceDownload {
         guard let info = try await CustomAudioSource.musicInfo(platform: pin.platform, query: query) else {
             throw AudioSourceMiss.noMatch
         }
-        let url = try await CustomAudioSource.ask(pin, info: info, runtime: runtime, query: query).stream.url
+        let stream = try await CustomAudioSource.ask(pin, info: info, runtime: runtime, query: query).stream
         try Task.checkCancellation()
-        return try await resource(track: track, url: url, reported: nil, wanted: wanted,
-                                  token: pin.token, accountScope: accountScope)
+        return try await resource(track: track, url: stream.url, reported: nil, wanted: wanted,
+                                  token: pin.token, headers: stream.headers, accountScope: accountScope)
     }
 
     private static func resource(track: Track, url: URL, reported: AudioQuality?, wanted: AudioQuality,
-                                 token: String? = nil, accountScope: String) async throws -> OfflineAudioResource {
+                                 token: String? = nil, headers: [String: String] = [:],
+                                 accountScope: String) async throws -> OfflineAudioResource {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
             throw OfflineAudioError.invalidResource
         }
@@ -74,7 +75,7 @@ enum CustomSourceDownload {
         // decrypts it as it lands (`BackgroundDownloadTransport`).
         let keyed = try await ContentDecryption.findKey(url)
         let url = keyed?.url ?? url
-        let probe = try await CustomAudioSource.downloadProbe(url, decryptor: keyed?.decryptor)
+        let probe = try await CustomAudioSource.downloadProbe(url, decryptor: keyed?.decryptor, headers: headers)
         guard let format = format(header: probe.header) else { throw Failure.unsupportedFormat }
         let qishui = await CustomAudioSource.qishuiHeader(url)
         let measured = qishui.flatMap(ContentDecryption.qishuiHeaderTier)
@@ -87,7 +88,7 @@ enum CustomSourceDownload {
                                             quality: served.rawValue, format: format, contentMD5: "")
         let descriptor = OfflineAudioDescriptor(identity: identity, byteCount: probe.byteCount, duration: track.duration)
         try descriptor.validate()
-        return OfflineAudioResource(descriptor: descriptor, url: url)
+        return OfflineAudioResource(descriptor: descriptor, url: url, headers: headers)
     }
 
     /// The tier a file holds, read from its header or estimated from its size.

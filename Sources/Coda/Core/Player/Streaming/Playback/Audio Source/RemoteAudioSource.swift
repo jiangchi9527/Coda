@@ -147,7 +147,8 @@ public class RemoteAudioSource: AudioStreamSource {
         streamOperationQueue.isSuspended = true
         streamOperationQueue.name = "remote.audio.source.data.stream.queue"
         retrierTimeout = retrier
-        mp4Restructure = RemoteMp4Restructure(url: self.url, networking: networkingClient)
+        mp4Restructure = RemoteMp4Restructure(url: self.url, networking: networkingClient,
+                                              headers: additionalRequestHeaders)
         startNetworkService()
     }
     
@@ -512,7 +513,8 @@ public class RemoteAudioSource: AudioStreamSource {
             var request = URLRequest(url: targetURL, timeoutInterval: 6)
             request.setValue("bytes=\(fileLength - 1024)-\(fileLength - 1)", forHTTPHeaderField: "Range")
             for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
+            guard let (data, response) = try? await BoundedNetworking.data(
+                      session: BoundedNetworking.session(timeout: 6), request: request, limit: 64 * 1024),
                   let http = response as? HTTPURLResponse, http.statusCode == 206, !data.isEmpty else { return }
             if let embedded = QMCDecryptor.embeddedKey(tail: [UInt8](data), fileSize: fileLength) {
                 audioSize.write { $0 = embedded.audioSize }
@@ -571,11 +573,15 @@ public class RemoteAudioSource: AudioStreamSource {
         urlRequest.httpBody = httpBody
 
         for header in additionalRequestHeaders {
-            urlRequest.addValue(header.value, forHTTPHeaderField: header.key)
+            urlRequest.setValue(header.value, forHTTPHeaderField: header.key)
         }
-        urlRequest.addValue("*/*", forHTTPHeaderField: "Accept")
-        urlRequest.addValue("1", forHTTPHeaderField: "Icy-MetaData")
-        urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        // Defaults only where the source did not name its own: addValue
+        // would merge a plugin's Accept with */* into one field.
+        if urlRequest.value(forHTTPHeaderField: "Accept") == nil {
+            urlRequest.setValue("*/*", forHTTPHeaderField: "Accept")
+        }
+        urlRequest.setValue("1", forHTTPHeaderField: "Icy-MetaData")
+        urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
         if supportsSeek, seekOffset > 0 {
             urlRequest.addValue("bytes=\(seekOffset)-", forHTTPHeaderField: "Range")
@@ -592,11 +598,15 @@ public class RemoteAudioSource: AudioStreamSource {
         urlRequest.httpBody = httpBody
 
         for header in additionalRequestHeaders {
-            urlRequest.addValue(header.value, forHTTPHeaderField: header.key)
+            urlRequest.setValue(header.value, forHTTPHeaderField: header.key)
         }
-        urlRequest.addValue("*/*", forHTTPHeaderField: "Accept")
-        urlRequest.addValue("1", forHTTPHeaderField: "Icy-MetaData")
-        urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        // Defaults only where the source did not name its own: addValue
+        // would merge a plugin's Accept with */* into one field.
+        if urlRequest.value(forHTTPHeaderField: "Accept") == nil {
+            urlRequest.setValue("*/*", forHTTPHeaderField: "Accept")
+        }
+        urlRequest.setValue("1", forHTTPHeaderField: "Icy-MetaData")
+        urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         urlRequest.addValue("bytes=0-1", forHTTPHeaderField: "Range")
         return urlRequest
     }

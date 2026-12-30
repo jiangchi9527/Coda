@@ -615,7 +615,8 @@ struct CustomAudioSource: AudioSource {
 
     /// `stream`, with the size and format the first bytes told.
     static func checked(_ address: String, durationMS: Int, token: String? = nil) async throws -> CustomSourceResults.Found {
-        guard let parsed = LXScriptRuntime.url(address), parsed.host != nil else {
+        guard let parsed = LXScriptRuntime.url(address),
+              NetworkAddressGuard.isPublicHTTP(parsed) else {
             throw AudioSourceMiss.noStream(String(localized: "返回的播放地址无效"))
         }
         // An encrypted file is checked through its key, which the address
@@ -718,9 +719,10 @@ struct CustomAudioSource: AudioSource {
 
     /// The first bytes and total size of a resolved address, for a download
     /// that has to know both before the transfer starts.
-    static func downloadProbe(_ url: URL, decryptor: ContentDecryption.StreamDecryptor? = nil) async throws -> (header: Data, byteCount: Int64) {
-        var result = await probe(url, ranged: true, decryptor: decryptor)
-        if case .refused = result { result = await probe(url, ranged: false, decryptor: decryptor) }
+    static func downloadProbe(_ url: URL, decryptor: ContentDecryption.StreamDecryptor? = nil,
+                              headers: [String: String] = [:]) async throws -> (header: Data, byteCount: Int64) {
+        var result = await probe(url, ranged: true, decryptor: decryptor, headers: headers)
+        if case .refused = result { result = await probe(url, ranged: false, decryptor: decryptor, headers: headers) }
         switch result {
         case .file(let file):
             guard let size = file.byteCount, size > 0 else { throw AudioSourceMiss.noStream(String(localized: "音源未提供文件大小")) }
@@ -740,12 +742,16 @@ struct CustomAudioSource: AudioSource {
         var isCompact: Bool { [.m4a, .aac, .ogg].contains(AudioContainer.sniff(header)) }
     }
 
-    private static func probe(_ address: URL, ranged: Bool, decryptor: ContentDecryption.StreamDecryptor? = nil) async -> ProbeResult {
+    private static func probe(_ address: URL, ranged: Bool, decryptor: ContentDecryption.StreamDecryptor? = nil,
+                              headers: [String: String] = [:]) async -> ProbeResult {
         let url = ContentDecryption.remote(address)
         // Some servers take several seconds to send the first bytes of a large lossless file.
         var request = URLRequest(url: url, timeoutInterval: 8)
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
         if ranged { request.setValue("bytes=0-41", forHTTPHeaderField: "Range") }
-        request.setValue(lxUserAgent, forHTTPHeaderField: "User-Agent")
+        if request.value(forHTTPHeaderField: "User-Agent") == nil {
+            request.setValue(lxUserAgent, forHTTPHeaderField: "User-Agent")
+        }
         guard let (bytes, response) = try? await probeSession.bytes(for: request),
               let http = response as? HTTPURLResponse else { return .unknown }
         guard (200...299).contains(http.statusCode) else {
@@ -764,7 +770,8 @@ struct CustomAudioSource: AudioSource {
         // audio's own header: read the bytes just past it.
         if let decryptor { header = decryptor.decrypt(header, offset: 0) }
         if ranged, let tagEnd = AudioContainer.id3End([UInt8](header)),
-           let inner = await audioBytes(of: url, from: tagEnd, decryptor: decryptor), AudioContainer.sniff(inner) != nil {
+           let inner = await audioBytes(of: url, from: tagEnd, decryptor: decryptor, headers: headers),
+           AudioContainer.sniff(inner) != nil {
             header = inner
         }
         // Judged by the bytes, as a browser's player would: the type a server
@@ -788,10 +795,14 @@ struct CustomAudioSource: AudioSource {
     }
 
     /// 42 bytes from `offset`, or nil when the server will not send them.
-    private static func audioBytes(of url: URL, from offset: Int, decryptor: ContentDecryption.StreamDecryptor? = nil) async -> Data? {
+    private static func audioBytes(of url: URL, from offset: Int, decryptor: ContentDecryption.StreamDecryptor? = nil,
+                                   headers: [String: String] = [:]) async -> Data? {
         var request = URLRequest(url: url, timeoutInterval: 8)
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
         request.setValue("bytes=\(offset)-\(offset + 41)", forHTTPHeaderField: "Range")
-        request.setValue(lxUserAgent, forHTTPHeaderField: "User-Agent")
+        if request.value(forHTTPHeaderField: "User-Agent") == nil {
+            request.setValue(lxUserAgent, forHTTPHeaderField: "User-Agent")
+        }
         guard let (bytes, response) = try? await probeSession.bytes(for: request),
               (response as? HTTPURLResponse)?.statusCode == 206 else { return nil }
         var data = Data()

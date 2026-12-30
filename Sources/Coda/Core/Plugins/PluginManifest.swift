@@ -79,6 +79,11 @@ struct PluginManifest: Codable, Hashable, Sendable {
     var permissions: [String]?
     /// Hosts the plugin may reach; `*` for any, `*.example.com` for subdomains.
     var hosts: [String]?
+    /// Hosts that may be reached over plain http. Nil (Coda-native
+    /// manifests written before this field) keeps the old behaviour for
+    /// the first request; a present list (MusicFree packages) is enforced:
+    /// every other host is https-only (audit B-06).
+    var plainHTTPHosts: [String]? = nil
     var secrets: [String]?
     var sources: [Source]
     var legacy: [String: Legacy]?
@@ -99,6 +104,7 @@ struct PluginManifest: Codable, Hashable, Sendable {
         case legacyNotASource(String)
         case unknownLegacyPlatform(String)
         case hostTooOld(String)
+        case invalidField(String)
 
         var errorDescription: String? {
             switch self {
@@ -114,6 +120,7 @@ struct PluginManifest: Codable, Hashable, Sendable {
             case .legacyNotASource(let id): return String(localized: "承接的旧平台 \(id) 不是插件声明的平台")
             case .unknownLegacyPlatform(let id): return String(localized: "没有可承接的旧平台 \(id)")
             case .hostTooOld(let range): return String(localized: "需要 Coda \(range)")
+            case .invalidField(let field): return String(localized: "插件清单字段无效：\(field)")
             }
         }
     }
@@ -124,11 +131,58 @@ struct PluginManifest: Codable, Hashable, Sendable {
         guard coda == Self.formatVersion else { throw Problem.format(coda) }
         guard Self.isValidID(id) else { throw Problem.invalidID(id) }
         guard SemanticVersion(version) != nil else { throw Problem.invalidVersion(version) }
-        guard !main.isEmpty, !main.hasPrefix("/"), !main.contains(".."), main.hasSuffix(".js") else { throw Problem.invalidMain }
+        // No dot-file/dot-directory segments anywhere a package path is
+        // named: the digest covers them now, but an entry the user cannot
+        // see in a file listing is still not a legitimate entry (B-03).
+        func hasDotSegment(_ path: String) -> Bool {
+            path.split(separator: "/").contains { $0.hasPrefix(".") && $0 != "." }
+        }
+        guard !main.isEmpty, !main.hasPrefix("/"), !main.contains(".."), main.hasSuffix(".js"),
+              !hasDotSegment(main) else { throw Problem.invalidMain }
+        for path in [locales, assets].compactMap({ $0 }) {
+            guard !path.hasPrefix("/"), !path.contains(".."), !hasDotSegment(path) else {
+                throw Problem.invalidField(path)
+            }
+        }
+        // Display fields are shown on the confirmation sheet; unbounded
+        // text can bury the warnings below it (B-09/B-15).
+        guard name.values.values.allSatisfy({ $0.count <= 120 }),
+              (author?.count ?? 0) <= 120,
+              (description?.values.values.allSatisfy({ $0.count <= 2000 }) ?? true) else {
+            throw Problem.invalidField("name/author/description")
+        }
+        for link in [updateURL, repository, bugs].compactMap({ $0 }) {
+            guard let url = URL(string: link), url.scheme == "https", url.host != nil else {
+                throw Problem.invalidField(link)
+            }
+        }
+        guard (hosts?.count ?? 0) <= 128, (secrets?.count ?? 0) <= 32,
+              sources.count <= 16, (permissions?.count ?? 0) <= 16 else {
+            throw Problem.invalidField("hosts/secrets/sources/permissions")
+        }
+        for pattern in hosts ?? [] {
+            guard Self.isValidHostPattern(pattern) else { throw Problem.invalidField(pattern) }
+        }
+        for slot in secrets ?? [] {
+            guard !slot.isEmpty, slot.count <= 64,
+                  slot.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0) })
+            else { throw Problem.invalidField(slot) }
+        }
         guard !sources.isEmpty else { throw Problem.noSources }
         var seen = Set<String>()
         for source in sources {
             guard MusicProvider(rawValue: source.id) != nil else { throw Problem.invalidSourceID(source.id) }
+            // `mf.*` is reserved for MusicFree packages synthesised by the
+            // host; a Coda-native manifest may not claim it (B-15/C-04).
+            // The synthesised package is marked by `plainHTTPHosts` being
+            // present (even when empty) plus a `mf-` plugin id.
+            if source.id.hasPrefix("mf.") {
+                guard plainHTTPHosts != nil, id.hasPrefix("mf-") else {
+                    throw Problem.invalidSourceID(source.id)
+                }
+            }
+            guard source.name.values.values.allSatisfy({ $0.count <= 120 }),
+                  source.requires.count <= 32 else { throw Problem.invalidField(source.id) }
             guard seen.insert(source.id).inserted else { throw Problem.duplicateSource(source.id) }
             for capability in source.requires where !Self.hostCapabilities.contains(capability) {
                 throw Problem.unknownCapability(capability)
@@ -137,11 +191,20 @@ struct PluginManifest: Codable, Hashable, Sendable {
         for permission in permissions ?? [] where !Self.permissions.contains(permission) {
             throw Problem.unknownPermission(permission)
         }
-        for (platform, _) in legacy ?? [:] {
+        for (platform, entry) in legacy ?? [:] {
             guard seen.contains(platform) else { throw Problem.legacyNotASource(platform) }
             guard let provider = MusicProvider(rawValue: platform), MusicProvider.legacy.contains(provider) else {
                 throw Problem.unknownLegacyPlatform(platform)
             }
+            // A legacy key must name its own platform (`beans.kugou.auth.v2`,
+            // `bodian.session`); host-owned items such as the saved-accounts
+            // blob are never handable (B-02).
+            for key in entry.keychain ?? [] {
+                guard Self.isValidLegacyKey(key, platform: platform) else {
+                    throw Problem.invalidField(key)
+                }
+            }
+            guard (entry.keychain?.count ?? 0) <= 8 else { throw Problem.invalidField(platform) }
         }
         if let host, let hostVersion, !SemanticVersion.satisfies(hostVersion, range: host) { throw Problem.hostTooOld(host) }
     }
@@ -153,6 +216,52 @@ struct PluginManifest: Codable, Hashable, Sendable {
     }
 
     func allows(permission: String) -> Bool { (permissions ?? []).contains(permission) }
+
+    /// Host-owned keychain items a plugin may never be handed.
+    static let reservedLegacyKeys: Set<String> = ["music.savedAccounts.v1"]
+
+    static func isValidLegacyKey(_ key: String, platform: String) -> Bool {
+        guard !reservedLegacyKeys.contains(key), !key.hasPrefix("music."),
+              key.count <= 128 else { return false }
+        let segments = key.lowercased().split(separator: ".").map(String.init)
+        guard segments.contains(platform.lowercased()) else { return false }
+        return key.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0)
+        }
+    }
+
+    /// `*`, `*.example.com` (at least two labels under the wildcard, so
+    /// `*.com` is refused), or an exact public host name.
+    static func isValidHostPattern(_ pattern: String) -> Bool {
+        let lowered = pattern.lowercased()
+        if lowered == "*" { return true }
+        let base = lowered.hasPrefix("*.") ? String(lowered.dropFirst(2)) : lowered
+        guard !base.isEmpty, base.count <= 253, !base.contains("*"),
+              !base.hasPrefix("."), !base.hasSuffix("."), !base.contains(".."),
+              !NetworkAddressGuard.isPrivateHost(base) else { return false }
+        let labels = base.split(separator: ".")
+        // A wildcard needs a registrable-looking base; an exact host may
+        // be a single label only if it is not a public suffix.
+        if lowered.hasPrefix("*.") { return labels.count >= 2 && !PluginCookieJar.isPublicSuffix(base) }
+        return labels.count >= 2 || base.contains("-")
+    }
+
+    /// Whether a request to `url` fits the declared hosts *and* scheme:
+    /// https for an allowed host, http only where plain http was declared
+    /// (or, for pre-field Coda manifests, where the host itself was
+    /// declared — the confirmation sheet discloses that). Ports are the
+    /// scheme defaults only (B-06).
+    func allows(url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(), allows(host: host),
+              !NetworkAddressGuard.isPrivateHost(host), url.user == nil, url.password == nil
+        else { return false }
+        if let port = url.port, port != (scheme == "https" ? 443 : 80) { return false }
+        if scheme == "http", let plainHTTPHosts {
+            return plainHTTPHosts.contains { $0.lowercased() == host }
+        }
+        return true
+    }
 
     /// Whether the plugin may reach `host` (`hosts` patterns; none declared allows none).
     func allows(host: String) -> Bool {

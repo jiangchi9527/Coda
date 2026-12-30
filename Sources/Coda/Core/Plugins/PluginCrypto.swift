@@ -74,6 +74,7 @@ enum PluginCrypto {
                 let box = try AES.GCM.seal(data, using: key, nonce: nonce, authenticating: options.additionalData)
                 return box.ciphertext + box.tag
             }
+            guard !options.tag.isEmpty || data.count >= 16 else { throw Failure.invalidArgument("gcm tag") }
             let tag = options.tag.isEmpty ? data.suffix(16) : options.tag
             let body = options.tag.isEmpty ? data.dropLast(16) : data
             let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: body, tag: tag)
@@ -229,8 +230,11 @@ enum PluginCrypto {
 
     static func randomBytes(_ count: Int) -> Data {
         var data = Data(count: max(0, min(count, 1 << 16)))
+        guard !data.isEmpty else { return data }
         let size = data.count
-        _ = data.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, size, $0.baseAddress!) }
+        _ = data.withUnsafeMutableBytes { buffer in
+            buffer.baseAddress.map { SecRandomCopyBytes(kSecRandomDefault, size, $0) } ?? errSecParam
+        }
         return data
     }
 
@@ -263,7 +267,7 @@ enum PluginCrypto {
         var output = Data()
         let chunk = 64 * 1024
         var buffer = [UInt8](repeating: 0, count: chunk)
-        let limit = 256 * 1024 * 1024
+        let limit = 64 * 1024 * 1024
         var status: Int32 = Z_OK
         try data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
             stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: Bytef.self).baseAddress)

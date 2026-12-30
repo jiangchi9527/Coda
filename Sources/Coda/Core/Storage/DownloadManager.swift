@@ -405,7 +405,9 @@ final class DownloadManager: ObservableObject {
             let data = await transport.pause(token: token)
             await store.releaseDownloadReservation(token: token)
             if let i = index(job.id), catalog.jobs[i].attempt == stamp, catalog.jobs[i].status == .paused {
-                if let data { try? await persistence.saveResumeData(data, jobID: job.id) }
+                // Custom-source requests may carry stream headers; resume
+                // data would persist them (audit A-12). Restart instead.
+                if let data, job.pin == nil { try? await persistence.saveResumeData(data, jobID: job.id) }
             }
         }
     }
@@ -678,6 +680,13 @@ final class DownloadManager: ObservableObject {
                 return
             }
             let resource: OfflineAudioResource
+            // Downloads are fetched through custom sources; under ownOnly
+            // that copy could never play, so say so instead of fetching
+            // it anyway (audit B-19). An explicit pin is a source choice.
+            if job.pin == nil, checksCustomSource,
+               SettingsManager.shared.playbackSourceMode == .ownOnly {
+                throw AudioSourceMiss.noStream(String(localized: "仅原平台模式下不通过自定义音源下载"))
+            }
             if let pin = job.pin, checksCustomSource {
                 resource = try await CustomSourceDownload.resource(track: job.track, pin: pin, accountScope: scope)
             } else {
@@ -801,7 +810,7 @@ final class DownloadManager: ObservableObject {
             transport.cancel(token: token)
             await store.releaseDownloadReservation(token: token)
             guard current(job) else { return }
-            if let resumeData { try? await persistence.saveResumeData(resumeData, jobID: job.id) }
+            if let resumeData, job.pin == nil { try? await persistence.saveResumeData(resumeData, jobID: job.id) }
             guard current(job) else { return }
             if ConnectivityFailure.matches(NSError(domain: domain, code: code)) {
                 await fail(job: job, error: NSError(domain: domain, code: code))

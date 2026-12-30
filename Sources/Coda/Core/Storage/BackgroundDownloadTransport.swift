@@ -55,6 +55,9 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
     /// background session itself, so the transfer can move to a foreground one.
     var backgroundUnavailable: (@Sendable (_ token: String, _ request: URLRequest?) -> Void)?
     private var progressDates: [String: Date] = [:]
+    /// Per-token byte caps (descriptor size + slack), audit A-10.
+    private let caps = OSAllocatedUnfairLock(initialState: [String: Int64]())
+    func setCap(_ cap: Int64, token: String) { caps.withLock { $0[token] = cap } }
     /// Background transfers whose finished file this process could not take;
     /// read on whichever session queue completes the task.
     private let handoffFailures = OSAllocatedUnfairLock(initialState: Set<String>())
@@ -149,9 +152,21 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
         }
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(BoundedNetworking.publicRedirect(response, request))
+    }
+
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         guard let token = downloadTask.taskDescription else { return }
+        let cap = caps.withLock { $0[token] } ?? 2_000_000_000
+        if totalBytesWritten > cap || totalBytesExpectedToWrite > cap {
+            downloadTask.cancel()
+            return
+        }
         let now = Date()
         guard now.timeIntervalSince(progressDates[token] ?? .distantPast) >= 0.25 || totalBytesWritten == totalBytesExpectedToWrite else { return }
         progressDates[token] = now
@@ -165,6 +180,7 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let token = task.taskDescription else { return }
         progressDates[token] = nil
+        caps.withLock { $0[token] = nil }
         if let url = task.response?.url { NeteaseCDNHost.markReachable(url) }
         let handoffFailed = handoffFailures.withLock { $0.remove(token) != nil }
         if handoffFailed, error == nil, let fallback = backgroundUnavailable {
@@ -229,6 +245,8 @@ final class BackgroundDownloadTransport: DownloadTransport {
         config.isDiscretionary = false
         config.httpMaximumConnectionsPerHost = 2
         config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.httpCookieAcceptPolicy = .never
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 30
@@ -248,6 +266,8 @@ final class BackgroundDownloadTransport: DownloadTransport {
         config.waitsForConnectivity = true
         config.httpMaximumConnectionsPerHost = 2
         config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.httpCookieAcceptPolicy = .never
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 30
@@ -297,6 +317,12 @@ final class BackgroundDownloadTransport: DownloadTransport {
     }
 
     func start(resource: OfflineAudioResource, token: String, allowsMetered: Bool, resumeData: Data?) {
+        guard NetworkAddressGuard.isPublicHTTP(ContentDecryption.remote(resource.url)) else {
+            delegate.continuation.yield(.failed(token: token, domain: NSURLErrorDomain,
+                                                code: NSURLErrorBadURL, resumeData: nil))
+            return
+        }
+        delegate.setCap(resource.descriptor.byteCount * 11 / 10 + 1_048_576, token: token)
         let preferred = NeteaseCDNHost.preferred(for: resource.url)
         var request = URLRequest(url: preferred)
         request.allowsCellularAccess = allowsMetered
@@ -307,8 +333,15 @@ final class BackgroundDownloadTransport: DownloadTransport {
         if resource.descriptor.identity.source == CustomSourceDownload.source {
             request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
         }
+        // The address's own headers last: a source-named User-Agent or
+        // Referer is what the CDN checks (sanitised, `StreamHeaders`).
+        for (field, value) in resource.headers { request.setValue(value, forHTTPHeaderField: field) }
         let session = foregroundSession ?? session
-        let task = resumeData.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: request)
+        // Resume data embeds the original request (headers included) on
+        // disk; when this address needs headers, re-resolve instead of
+        // resurrecting them from disk (audit A-12).
+        let usableResume = resource.headers.isEmpty ? resumeData : nil
+        let task = usableResume.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: request)
         task.taskDescription = token
         tasks[token] = task
         task.resume()

@@ -24,8 +24,9 @@ enum PluginModels {
     // MARK: Plugin → Coda
 
     static func song(_ value: JSONValue, provider: MusicProvider) -> ProviderSong? {
-        guard let object = value.object, let id = object["id"]?.string, !id.isEmpty else { return nil }
-        var data = object["data"]?.object ?? [:]
+        guard let object = value.object, let id = object["id"]?.string,
+              !id.isEmpty, id.count <= 512 else { return nil }
+        var data = PluginDataSanitizer.cleaned(object["data"]?.object ?? [:])
         data[PluginData.handleKey] = .string(id)
         let artists = credits(object["artists"] ?? object["artist"])
         if artists.contains(where: { $0.id != nil }) {
@@ -42,19 +43,22 @@ enum PluginModels {
         let fee = object["fee"]?.int ?? (object["vip"]?.bool == true ? 1 : 0)
         if let kind = object["kind"]?.string, !kind.isEmpty { data[kindKey] = .string(kind) }
         return ProviderSong(
-            id: Int(id) ?? 0, name: object["title"]?.string ?? object["name"]?.string ?? "",
-            artists: artists.map(\.name).joined(separator: " / "), album: albumName,
+            id: Int(id) ?? 0,
+            name: String((object["title"]?.string ?? object["name"]?.string ?? "").prefix(500)),
+            artists: String(artists.map(\.name).joined(separator: " / ").prefix(500)),
+            album: String(albumName.prefix(500)),
             coverURL: url(object["coverUrl"]), duration: (object["durationMs"]?.double ?? 0) / 1000,
             reference: .plugin(provider, data), fee: fee)
     }
 
     static func songs(_ value: JSONValue?, provider: MusicProvider) -> [ProviderSong] {
-        items(value).compactMap { song($0, provider: provider) }
+        items(value).prefix(1000).compactMap { song($0, provider: provider) }
     }
 
     static func playlist(_ value: JSONValue, provider: MusicProvider) -> ProviderPlaylist? {
-        guard let object = value.object, let id = object["id"]?.string, !id.isEmpty else { return nil }
-        var data = object["data"]?.object ?? [:]
+        guard let object = value.object, let id = object["id"]?.string,
+              !id.isEmpty, id.count <= 512 else { return nil }
+        var data = PluginDataSanitizer.cleaned(object["data"]?.object ?? [:])
         data[PluginData.handleKey] = .string(id)
         let type = object["type"]?.string ?? "playlist"
         if type != "playlist" { data[kindKey] = .string(type) }
@@ -65,7 +69,8 @@ enum PluginModels {
         if let creatorName = object["creatorName"]?.string, !creatorName.isEmpty { data[creatorNameKey] = .string(creatorName) }
         if let avatar = url(object["creatorAvatarUrl"]) { data[creatorAvatarKey] = .string(avatar.absoluteString) }
         if object["subscribable"]?.bool == false { data[fixedKey] = true }
-        var playlist = ProviderPlaylist(id: Int(id) ?? 0, name: object["title"]?.string ?? object["name"]?.string ?? "",
+        var playlist = ProviderPlaylist(id: Int(id) ?? 0,
+                                        name: String((object["title"]?.string ?? object["name"]?.string ?? "").prefix(500)),
                                         coverURL: url(object["coverUrl"]), trackCount: object["trackCount"]?.int ?? 0,
                                         source: provider)
         playlist.reference = .plugin(provider, data)
@@ -76,7 +81,7 @@ enum PluginModels {
     }
 
     static func playlists(_ value: JSONValue?, provider: MusicProvider) -> [ProviderPlaylist] {
-        items(value).compactMap { playlist($0, provider: provider) }
+        items(value).prefix(1000).compactMap { playlist($0, provider: provider) }
     }
 
     static func album(_ value: JSONValue, provider: MusicProvider) -> ProviderAlbum? {
@@ -92,7 +97,7 @@ enum PluginModels {
     }
 
     static func albums(_ value: JSONValue?, provider: MusicProvider) -> [ProviderAlbum] {
-        items(value).compactMap { album($0, provider: provider) }
+        items(value).prefix(1000).compactMap { album($0, provider: provider) }
     }
 
     static func artist(_ value: JSONValue, provider: MusicProvider) -> ProviderArtist? {
@@ -101,7 +106,7 @@ enum PluginModels {
     }
 
     static func artists(_ value: JSONValue?, provider: MusicProvider) -> [ProviderArtist] {
-        items(value).compactMap { artist($0, provider: provider) }
+        items(value).prefix(1000).compactMap { artist($0, provider: provider) }
     }
 
     /// A list, or a page's `items`.
@@ -110,8 +115,10 @@ enum PluginModels {
     }
 
     static func url(_ value: JSONValue?) -> URL? {
-        guard let text = value?.string, !text.isEmpty else { return nil }
-        return URL(string: text) ?? LXScriptRuntime.url(text)
+        guard let text = value?.string, !text.isEmpty, text.count <= 4096,
+              let url = URL(string: text) ?? LXScriptRuntime.url(text),
+              NetworkAddressGuard.isPublicHTTP(url) else { return nil }
+        return url
     }
 
     private static func credits(_ value: JSONValue?) -> [(id: String?, name: String)] {
@@ -148,7 +155,9 @@ enum PluginModels {
     }
 
     static func data(of song: ProviderSong) -> PluginData {
-        if case .plugin(_, let data) = song.reference { return data }
+        if case .plugin(_, let data) = song.reference {
+            return PluginDataSanitizer.cleaned(data)
+        }
         var fields = legacyFields(song) ?? [:]
         if case .qq = song.reference, song.id > 0 { fields["qqSongId"] = .number(Double(song.id)) }
         return fields
@@ -161,7 +170,9 @@ enum PluginModels {
         if let owned = playlist.isOwned { object["isOwned"] = .bool(owned) }
         if let subscribed = playlist.isSubscribed { object["isSubscribed"] = .bool(subscribed) }
         let data: PluginData
-        if case .plugin(_, let own) = playlist.reference { data = own } else { data = legacyFields(playlist) ?? [:] }
+        if case .plugin(_, let own) = playlist.reference {
+            data = PluginDataSanitizer.cleaned(own)
+        } else { data = legacyFields(playlist) ?? [:] }
         object["id"] = data[PluginData.handleKey] ?? .string(playlist.bodian?.playlistID ?? playlist.qishui?.playlistID ?? String(playlist.id))
         if data[likedKey]?.bool == true { object["isLiked"] = true }
         object["type"] = data[kindKey] ?? (playlist.qq?.isRadio == true ? "radio" : "playlist")
@@ -196,12 +207,16 @@ enum PluginModels {
     /// `lyrics@1.getLyrics` → `LyricResponse`. Encrypted QRC / KRC are opened
     /// by `ContentDecryption`; QRC, KRC and lrcx word timing become YRC.
     static func lyrics(_ value: JSONValue) throws -> LyricResponse {
+        // Bound every lyric field before parsing (audit B-12).
+        func capped(_ text: String?) -> String? {
+            text.flatMap { $0.isEmpty ? nil : String($0.prefix(1_048_576)) }
+        }
         if value["instrumental"]?.bool == true { return AlternativeLyricsAPI.instrumentalResponse() }
-        var lrc = value["lrc"]?.string.flatMap { $0.isEmpty ? nil : $0 }
-        var yrc = value["yrc"]?.string.flatMap { $0.isEmpty ? nil : $0 }
-        let translation = value["translation"]?.string.flatMap { $0.isEmpty ? nil : $0 }
-        let romanization = value["romanization"]?.string.flatMap { $0.isEmpty ? nil : $0 }
-        if let main = value["main"], let text = main["text"]?.string, !text.isEmpty {
+        var lrc = capped(value["lrc"]?.string)
+        var yrc = capped(value["yrc"]?.string)
+        let translation = capped(value["translation"]?.string)
+        let romanization = capped(value["romanization"]?.string)
+        if let main = value["main"], let text = capped(main["text"]?.string) {
             let format = (main["format"]?.string ?? "lrc").lowercased()
             let encrypted = main["encrypted"]?.bool == true
             switch format {
@@ -248,5 +263,88 @@ enum PluginModels {
             let milliseconds = Int((line.time * 1000).rounded())
             return String(format: "[%02d:%02d.%03d]%@", milliseconds / 60000, milliseconds / 1000 % 60, milliseconds % 1000, line.text)
         }.joined(separator: "\n")
+    }
+}
+
+/// Strips credential-shaped fields from plugin data before it is stored
+/// or handed to another plugin (audit B-13/C-03). Identity and playback
+/// fields (ids, handles, quality hashes) survive; anything whose key
+/// names a credential, whose string value is a JSON blob or URL carrying
+/// credential parameters, or that nests too deep does not.
+enum PluginDataSanitizer {
+    static let credentialFragments = [
+        "token", "cookie", "password", "passwd", "pwd", "secret",
+        "authorization", "credential", "apikey", "api_key", "api-key",
+        "session", "bearer", "signature", "privatekey", "private_key",
+        "accesskey", "access_key", "freesign",
+    ]
+
+    static func isCredentialKey(_ key: String) -> Bool {
+        let lowered = key.lowercased()
+        // Short roots only as whole keys/segments, so `author` and
+        // `design` survive while `auth`, `sign`, `sid` do not.
+        if ["auth", "sign", "sid"].contains(lowered) { return true }
+        if lowered.hasPrefix("auth-") || lowered.hasPrefix("auth_")
+            || lowered.hasSuffix("-auth") || lowered.hasSuffix("_auth")
+            || lowered.hasSuffix("-sign") || lowered.hasSuffix("_sign") { return true }
+        return credentialFragments.contains { lowered.contains($0) }
+    }
+
+    static func cleaned(_ data: PluginData) -> PluginData {
+        var result = data.filter { !isCredentialKey($0.key) }
+            .mapValues { cleanedValue($0, depth: 0) }
+        if let encoded = try? JSONEncoder().encode(result), encoded.count > 65_536 {
+            result = result.filter {
+                $0.key == PluginData.handleKey || $0.key == PluginModels.kindKey
+            }
+            // Identity values themselves are capped (audit C-08).
+            result = result.mapValues { value in
+                if case .string(let text) = value { return .string(String(text.prefix(512))) }
+                return value
+            }
+        }
+        return result
+    }
+
+    static func cleanedValue(_ value: JSONValue, depth: Int) -> JSONValue {
+        guard depth <= 6 else { return .null }
+        switch value {
+        case .object(let object):
+            return .object(object.filter { !isCredentialKey($0.key) }
+                .mapValues { cleanedValue($0, depth: depth + 1) })
+        case .array(let items):
+            return .array(items.prefix(200).map { cleanedValue($0, depth: depth + 1) })
+        case .string(let text):
+            return .string(cleanedString(text))
+        default:
+            return value
+        }
+    }
+
+    static func cleanedURL(_ url: URL) -> URL? {
+        URL(string: cleanedString(url.absoluteString))
+    }
+
+    static func cleanedURLString(_ text: String) -> String? {
+        let cleaned = cleanedString(text)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    /// A string that is itself a credential carrier: JSON mentioning a
+    /// credential key, or a URL whose query carries one.
+    static func cleanedString(_ text: String) -> String {
+        let capped = String(text.prefix(8192))
+        let lowered = capped.lowercased()
+        if capped.hasPrefix("{"), credentialFragments.contains(where: { lowered.contains("\"\($0)") }) {
+            return ""
+        }
+        if let components = URLComponents(string: capped), components.scheme != nil,
+           let query = components.queryItems, !query.isEmpty {
+            var parts = components
+            parts.queryItems = query.filter { !isCredentialKey($0.name) }
+            if parts.queryItems?.isEmpty == true { parts.queryItems = nil }
+            return parts.url?.absoluteString ?? capped
+        }
+        return capped
     }
 }

@@ -110,6 +110,8 @@ struct TrackRow: View {
 
     private let player = PlayerService.shared
     @ObservedObject private var playback = TrackRowPlaybackState.shared
+    /// So a Bilibili rename (or local favorite) updates the row live.
+    @ObservedObject private var localLibrary = LocalLibraryStore.shared
     @Environment(\.openDestination) private var openDestination
     @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .body) private var compactArtworkSize: CGFloat = Theme.Layout.trackArtworkSize
@@ -327,7 +329,7 @@ struct TrackRow: View {
         }
         .buttonStyle(PressableButtonStyle(pressScale: 0.92))
         .disabled(!isPlayable)
-        .accessibilityLabel("播放：\(track.name)")
+        .accessibilityLabel("播放：\(track.displayTitle)")
         #else
         if track.album.id != 0, !track.album.name.isEmpty {
             Button {
@@ -439,7 +441,7 @@ struct TrackRow: View {
     }
 
     private var songTitle: Text {
-        let title = Text(track.name)
+        let title = Text(track.displayTitle)
             .font(Theme.Typography.trackTitle)
             .foregroundColor(isCurrent ? (!isCompact && style == .likedMusic ? Theme.LikedMusic.accent(colorScheme) : Theme.accent) : .primary)
         guard let subtitle = track.subtitle, !subtitle.isEmpty, !isCompact else { return title }
@@ -553,11 +555,19 @@ struct TrackRow: View {
         if account.provider(for: track).descriptor.offersSongRelatedPage {
             Button("歌曲相关内容") { openDestination(.qqBrowse(.songRelated(track.id))) }
         }
-        let trackProvider = account.provider(for: track)
-        if trackProvider.supportsFavoriteChanges || trackProvider.supports(.playlistTrackAddition) {
+        // Local favorites make collecting possible for every source:
+        // MusicFree (Bilibili) songs are kept on this device directly,
+        // with no cross-platform matching; QQ/NetEase write back to the
+        // platform account (see FavoriteActions).
         Button("收藏…") {
             AddToPlaylistPresenter.shared.track = track
         }
+        // Rename is Bilibili MusicFree only (Su's scoping); other sources
+        // get no entry point.
+        if LocalLibraryStore.shared.canRename(track) {
+            Button("改显示名…") {
+                RenameTrackPresenter.shared.track = track
+            }
         }
         if let onDeleteFromCloud {
             Button("从云盘中删除", role: .destructive) { onDeleteFromCloud(track) }
@@ -624,18 +634,19 @@ struct TrackRow: View {
 private struct TrackRowFavoriteIcon: View {
     let track: Track
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var localLibrary = LocalLibraryStore.shared
 
     var body: some View {
-        if account.provider(for: track).supportsFavoriteChanges {
-            let liked = account.isLiked(track.id)
-            PlayerFavoriteIcon(liked: liked, size: 16, tint: Theme.accent)
-                .frame(width: 24, height: 24)
-                .opacity(liked ? 1 : 0)
-                .allowsHitTesting(false)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("已收藏")
-                .accessibilityHidden(!liked)
-        }
+        // Local favorites count too, so a Bilibili song kept on this
+        // device shows its star like a platform-liked song.
+        let liked = FavoriteActions.isFavorited(track)
+        PlayerFavoriteIcon(liked: liked, size: 16, tint: Theme.accent)
+            .frame(width: 24, height: 24)
+            .opacity(liked ? 1 : 0)
+            .allowsHitTesting(false)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("已收藏")
+            .accessibilityHidden(!liked)
     }
 }
 
@@ -1073,10 +1084,92 @@ final class AddToPlaylistPresenter: ObservableObject {
 
 struct AddToPlaylistPresentation: ViewModifier {
     @ObservedObject private var presenter = AddToPlaylistPresenter.shared
+    @ObservedObject private var renamePresenter = RenameTrackPresenter.shared
 
     func body(content: Content) -> some View {
-        content.sheet(item: $presenter.track) { track in
-            AddToPlaylistSheet(track: track)
+        content
+            .sheet(item: $presenter.track) { track in
+                AddToPlaylistSheet(track: track)
+            }
+            .sheet(item: $renamePresenter.track) { track in
+                RenameTrackSheet(track: track)
+            }
+    }
+}
+
+/// One window-level rename sheet, like the collect sheet above. Only
+/// Bilibili MusicFree songs ever reach it (see
+/// `LocalLibraryStore.isRenamable`); the store refuses other sources.
+@MainActor
+final class RenameTrackPresenter: ObservableObject {
+    static let shared = RenameTrackPresenter()
+    @Published var track: Track?
+}
+
+struct RenameTrackSheet: View {
+    let track: Track
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var localLibrary = LocalLibraryStore.shared
+    @State private var name = ""
+    @FocusState private var isFocused: Bool
+
+    private var isRenamed: Bool { localLibrary.customTitle(for: track) != nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
+            Text("改显示名")
+                .font(Theme.Typography.sectionTitle.weight(.bold))
+            TextField("显示名", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .focused($isFocused)
+                #if os(iOS)
+                .submitLabel(.done)
+                #endif
+                .onSubmit { save() }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("renameTrackField")
+            Text("原标题：\(track.name)")
+                .font(Theme.Typography.secondary)
+                .foregroundStyle(.secondary)
+            Text("只改这台设备上的显示，不改 B站上的标题；清空保存即恢复原名。")
+                .font(Theme.Typography.secondary)
+                .foregroundStyle(.secondary)
+            HStack(spacing: Theme.Spacing.component) {
+                if isRenamed {
+                    Button("恢复原名") {
+                        if localLibrary.rename(track, to: nil) { dismiss() }
+                        else { ToastCenter.shared.show(String(localized: "恢复原名保存失败")) }
+                    }
+                    .frame(minHeight: 44)
+                }
+                Spacer()
+                Button("取消") { dismiss() }
+                    .frame(minHeight: 44)
+                Button("保存") { save() }
+                    .fontWeight(.semibold)
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("renameTrackSave")
+            }
+        }
+        .padding(Theme.Layout.contentInset)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        #if os(iOS)
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+        #else
+        .frame(width: 400)
+        #endif
+        .onAppear {
+            name = localLibrary.displayTitle(for: track)
+            isFocused = true
+        }
+    }
+
+    private func save() {
+        if localLibrary.rename(track, to: name) {
+            dismiss()
+        } else {
+            ToastCenter.shared.show(String(localized: "改名保存失败"))
         }
     }
 }

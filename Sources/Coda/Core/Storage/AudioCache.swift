@@ -76,6 +76,20 @@ struct AudioCacheEntry: Sendable {
     let metadata: AudioCacheMetadata
 }
 
+extension AudioCacheMetadata {
+    /// Whether this copy came from the track's own source, for
+    /// `PlaybackSourceMode.ownOnly`: `.netease` is the historical name for
+    /// "the track's own platform, whichever it is", and an external copy
+    /// counts only when it names the track's own provider. Older external
+    /// entries without a source id are foreign by default.
+    func isOwnSource(provider: MusicProvider) -> Bool {
+        switch source {
+        case .netease: return true
+        case .external: return sourceID == provider.rawValue
+        }
+    }
+}
+
 struct AudioCacheWriteSession: Sendable {
     let id: UUID
     let partialFileURL: URL

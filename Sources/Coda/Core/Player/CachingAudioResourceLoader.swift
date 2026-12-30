@@ -40,6 +40,7 @@ final class CachingAudioResourceLoader: NSObject {
     /// Moves to the CDN twin when its host cannot be reached (see
     /// `NeteaseCDNHost`). Read and written on the delegate queue only.
     private var remoteURL: URL
+    private let headers: [String: String]
     private let trackID: Int
     private let requestedQuality: String
     private let servedQuality: String?
@@ -148,9 +149,11 @@ final class CachingAudioResourceLoader: NSObject {
         source: AudioCacheSource,
         maximumCacheSizeMB: Int,
         cache: AudioCache = .shared,
-        sessionConfiguration: URLSessionConfiguration = .default
+        headers: [String: String] = [:],
+        sessionConfiguration: URLSessionConfiguration = .ephemeral
     ) throws {
         self.remoteURL = remoteURL
+        self.headers = headers
         self.trackID = trackID
         self.requestedQuality = requestedQuality
         self.servedQuality = servedQuality
@@ -176,6 +179,9 @@ final class CachingAudioResourceLoader: NSObject {
         let configuration = sessionConfiguration
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
     }
 
@@ -284,6 +290,7 @@ final class CachingAudioResourceLoader: NSObject {
             return
         }
         var request = URLRequest(url: remoteURL)
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let rangeValue: String
         if pending.requestsAllDataToEnd {
@@ -315,6 +322,7 @@ final class CachingAudioResourceLoader: NSObject {
 
     private func startNetworkRequest(for scheduledRange: ByteRangePlanner.ScheduledRange) {
         var request = URLRequest(url: remoteURL)
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(
             "bytes=\(scheduledRange.range.lowerBound)-\(scheduledRange.range.upperBound - 1)",
@@ -332,6 +340,7 @@ final class CachingAudioResourceLoader: NSObject {
               pending.deliveredOffset < pendingRange.upperBound else { return }
         let range = pending.deliveredOffset..<pendingRange.upperBound
         var request = URLRequest(url: remoteURL)
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
         let task = session.dataTask(with: request)
@@ -1062,6 +1071,12 @@ extension CachingAudioResourceLoader: AVAssetResourceLoaderDelegate {
 }
 
 extension CachingAudioResourceLoader: URLSessionDataDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(BoundedNetworking.publicRedirect(response, request))
+    }
     func urlSession(
         _ session: URLSession,
         dataTask: URLSessionDataTask,

@@ -3,12 +3,12 @@
 @preconcurrency import AVFoundation
 
 enum AudioPlaybackFormat {
-    static func load(from url: URL) async -> AVAudioFormat? {
+    static func load(from url: URL, headers: [String: String] = [:]) async -> AVAudioFormat? {
         if !url.isFileURL,
            ContentDecryption.scheme(of: url) == .qmc,
            let ekey = EncryptedAudio.key(in: url), !ekey.isEmpty,
            let decryptor = try? QMCDecryptor(ekey: ekey) {
-            guard let header = await EncryptedAudio.probeQMCStart(ContentDecryption.remote(url), decryptor: decryptor),
+            guard let header = await EncryptedAudio.probeQMCStart(ContentDecryption.remote(url), decryptor: decryptor, headers: headers),
                   let info = flacStreamInfo(from: header),
                   info.sampleRate > 0, (1...2).contains(info.channels) else { return nil }
             return AVAudioFormat(
@@ -34,7 +34,11 @@ enum AudioPlaybackFormat {
             guard let file = try? AVAudioFile(forReading: url) else { return nil }
             format = file.processingFormat
         } else {
-            let asset = AVURLAsset(url: url)
+            // The probe is a real request to the stream host: without the
+            // headers the address needs (e.g. Bilibili's Referer) it 403s
+            // and the deck falls back to a guessed format.
+            let asset = headers.isEmpty ? AVURLAsset(url: url)
+                : AVURLAsset(url: url, options: [AVURLAssetHTTPHeaderFieldsKey: headers])
             guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
                   let description = try? await track.load(.formatDescriptions).first else { return nil }
             // Surround files (QQ Music and KuGou atmos tiers) crash the

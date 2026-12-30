@@ -6,6 +6,14 @@
 import Foundation
 
 final class NetworkSessionDelegate: NSObject, URLSessionDataDelegate {
+    /// Plugin-chosen stream addresses: redirects stay public, never
+    /// downgrade, and stream headers do not ride across hosts (A-02/A-05).
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(BoundedNetworking.publicRedirect(response, request))
+    }
     weak var taskProvider: StreamTaskProvider?
     var httpDataSink: ((HTTPAudioDataChunk) -> Void)?
     private var cacheRanges: [Int: HTTPAudioDataRange] = [:]

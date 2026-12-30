@@ -25,6 +25,8 @@ final class PluginInstallFlow: ObservableObject {
     @Published var error: String?
     @Published var showsLinkPrompt = false
     @Published var link = ""
+    @Published var showsMusicFreeLinkPrompt = false
+    @Published var musicFreeLink = ""
     private var pendingFiles: [PendingFile] = []
 
     /// Every file stays pickable (`.item`): packages arrive with any extension
@@ -95,14 +97,19 @@ final class PluginInstallFlow: ObservableObject {
         stage { try await PluginManager.shared.stage(remote: address) }
     }
 
+    func importMusicFreeLink() {
+        let address = musicFreeLink
+        stage { try await PluginManager.shared.stageMusicFree(remote: address) }
+    }
+
     func install(_ entry: PluginIndex.Entry, from index: PluginIndex?) {
         stage { try await PluginManager.shared.stage(remote: entry.url, expectedSHA256: entry.sha256, index: index?.name) }
     }
 
-    func finish(_ staged: StagedPlugin, enabling: Bool, legacy: [String]) {
+    func finish(_ staged: StagedPlugin, enabling: Bool, legacy: [String], clearOldData: Bool = false) {
         self.staged = nil
         do {
-            let installed = try PluginManager.shared.install(staged)
+            let installed = try PluginManager.shared.install(staged, clearOldData: clearOldData)
             if enabling { PluginManager.shared.approve(installed.id, legacy: legacy) }
             RunLog.info(.plugin, "已安装插件 \(installed.manifest.name.localized) \(installed.manifest.version)")
             ToastCenter.shared.show(String(localized: "已安装「\(installed.manifest.name.localized)」"))
@@ -164,6 +171,12 @@ struct PluginsView: View {
                         flow.showsLinkPrompt = true
                     } label: {
                         Label("从网址安装…", systemImage: "link.badge.plus")
+                    }
+                    Button {
+                        flow.musicFreeLink = ""
+                        flow.showsMusicFreeLinkPrompt = true
+                    } label: {
+                        Label("从网址安装 MusicFree 插件…", systemImage: "music.note.list")
                     }
                     NavigationLink {
                         PluginIndexesView(flow: flow)
@@ -227,6 +240,18 @@ struct PluginInstallPresenter: ViewModifier {
             } message: {
                 Text("输入 .codaplugin 文件的 https 地址")
             }
+            .alert("从网址安装 MusicFree 插件", isPresented: $flow.showsMusicFreeLinkPrompt) {
+                TextField("https://…/plugin.js", text: $flow.musicFreeLink)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+                    .autocorrectionDisabled()
+                Button("取消", role: .cancel) {}
+                Button("读取") { flow.importMusicFreeLink() }
+            } message: {
+                Text("输入 MusicFree 单文件插件（.js）的 https 地址。下载后会先显示它要访问的域名，你确认后才会安装并运行；它只能访问确认页列出的域名。")
+            }
             .alert("无法安装插件", isPresented: Binding(get: { flow.error != nil }, set: { if !$0 { flow.error = nil } })) {
                 Button("好", role: .cancel) {}
             } message: {
@@ -238,8 +263,9 @@ struct PluginInstallPresenter: ViewModifier {
                                    mode: .install(staged.origin)) { decision in
                     switch decision {
                     case .cancel: flow.cancel(staged)
-                    case .install: flow.finish(staged, enabling: false, legacy: [])
-                    case .enable(let legacy): flow.finish(staged, enabling: true, legacy: legacy)
+                    case .install(let clear): flow.finish(staged, enabling: false, legacy: [], clearOldData: clear)
+                    case .enable(let legacy, let clear):
+                        flow.finish(staged, enabling: true, legacy: legacy, clearOldData: clear)
                     }
                 }
             }
@@ -299,7 +325,7 @@ struct PluginStatusDot: View {
 /// hosts, permissions and signature. Confirming binds to this exact package.
 struct PluginApprovalView: View {
     enum Mode { case install(InstalledPlugin.Origin), enable }
-    enum Decision { case cancel, install, enable(legacy: [String]) }
+    enum Decision { case cancel, install(clearOldData: Bool), enable(legacy: [String], clearOldData: Bool) }
 
     let manifest: PluginManifest
     let digest: String
@@ -309,6 +335,7 @@ struct PluginApprovalView: View {
     let mode: Mode
     let decide: (Decision) -> Void
     @State private var legacy: Set<String> = []
+    @State private var clearOldData = false
 
     private var isUpdate: Bool { replacing != nil }
     private var keepsApproval: Bool { replacing?.approvedDigest != nil }
@@ -329,6 +356,16 @@ struct PluginApprovalView: View {
                         }
                         if let replacing {
                             LabeledContent("更新", value: "\(replacing.manifest.version) → \(manifest.version)")
+                            if replacing.manifest.author != manifest.author {
+                                Label("作者已变化：\(replacing.manifest.author ?? "（无）") → \(manifest.author ?? "（无）")",
+                                      systemImage: "exclamationmark.triangle")
+                                    .foregroundStyle(.orange)
+                                    .font(Theme.Typography.caption)
+                            }
+                            Text("更新会保留这个插件之前保存的数据（设置、Cookie、钥匙串凭证），新版本可以读取它们。")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                            Toggle("更新前清除旧数据", isOn: $clearOldData)
                         }
                         if case .install(let origin) = mode {
                             Text(origin.title).font(Theme.Typography.caption).foregroundStyle(.secondary)
@@ -357,6 +394,14 @@ struct PluginApprovalView: View {
                             Text(PluginDescriptions.hosts(manifest.hosts ?? []))
                                 .font(Theme.Typography.caption)
                                 .foregroundStyle((manifest.hosts ?? []).contains("*") ? .orange : .secondary)
+                            if manifest.plainHTTPHosts == nil {
+                                Text("它可能通过未加密的 http 访问这些域名（MusicFree 插件会在上方单独标出 http 域名）。")
+                                    .font(Theme.Typography.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("播放地址由插件给出，可能指向上面之外的 CDN 域名；本机与局域网地址会被拒绝。")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
                         }
                     } header: {
                         Text("权限")
@@ -367,7 +412,12 @@ struct PluginApprovalView: View {
                             ForEach(legacyPlatforms.keys.sorted(), id: \.self) { platform in
                                 Toggle(isOn: Binding(get: { legacy.contains(platform) },
                                                      set: { if $0 { legacy.insert(platform) } else { legacy.remove(platform) } })) {
-                                    Text("交给它 \(MusicProvider(rawValue: platform)?.name ?? platform) 已保存的登录")
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("交给它 \(MusicProvider(rawValue: platform)?.name ?? platform) 已保存的登录")
+                                        Text("将交出的钥匙串条目：\((legacyPlatforms[platform]?.keychain ?? []).joined(separator: "、"))")
+                                            .font(Theme.Typography.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                         } header: {
@@ -403,12 +453,12 @@ struct PluginApprovalView: View {
                     Button("取消") { decide(.cancel) }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(primaryTitle) { decide(.enable(legacy: legacy.sorted())) }
+                    Button(primaryTitle) { decide(.enable(legacy: legacy.sorted(), clearOldData: clearOldData)) }
                 }
             }
             .safeAreaInset(edge: .bottom) {
                 if case .install = mode, !keepsApproval {
-                    Button("仅安装，暂不启用") { decide(.install) }
+                    Button("仅安装，暂不启用") { decide(.install(clearOldData: clearOldData)) }
                         .buttonStyle(.borderless)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, Theme.Spacing.component)
@@ -416,7 +466,9 @@ struct PluginApprovalView: View {
                         .background(.bar)
                 }
             }
-            .onAppear { legacy = Set(replacing?.legacyGrants ?? []) }
+            // Legacy hand-over is never pre-checked, updates included:
+            // the user re-confirms exactly what is handed over (B-11).
+            .onAppear { legacy = [] }
         }
         #if os(macOS)
         .frame(minWidth: 480, minHeight: 560)
@@ -466,7 +518,10 @@ enum PluginDescriptions {
     static func hosts(_ hosts: [String]) -> String {
         if hosts.contains("*") { return String(localized: "可访问任意网站") }
         if hosts.isEmpty { return String(localized: "未声明可访问的网站") }
-        return String(localized: "可访问：") + hosts.joined(separator: "、")
+        let described = hosts.map { host in
+            host.hasPrefix("*.") ? String(localized: "\(String(host.dropFirst(2))) 及其所有子域名") : host
+        }
+        return String(localized: "可访问：") + described.joined(separator: "、")
     }
 
     static func capabilities(_ ids: [String]) -> String {
@@ -589,10 +644,10 @@ struct PluginDetailView: View {
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
-                    if let repository = plugin.manifest.repository, let url = URL(string: repository) {
+                    if let repository = plugin.manifest.repository, let url = URL(string: repository), url.scheme == "https" {
                         Button("项目主页") { openURL(url) }
                     }
-                    if let bugs = plugin.manifest.bugs, let url = URL(string: bugs) {
+                    if let bugs = plugin.manifest.bugs, let url = URL(string: bugs), url.scheme == "https" {
                         Button("反馈问题") { openURL(url) }
                     }
                 }
@@ -618,7 +673,7 @@ struct PluginDetailView: View {
             PluginApprovalView(manifest: plugin.manifest, digest: plugin.digest, signature: plugin.signedBy,
                                pinnedKey: plugin.pinnedKey, replacing: nil, mode: .enable) { decision in
                 approving = false
-                if case .enable(let legacy) = decision { manager.approve(plugin.id, legacy: legacy) }
+                if case .enable(let legacy, _) = decision { manager.approve(plugin.id, legacy: legacy) }
             }
         }
         .confirmationDialog("卸载「\(plugin.manifest.name.localized)」？", isPresented: $confirmsUninstall, titleVisibility: .visible) {

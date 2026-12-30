@@ -30,6 +30,9 @@ struct PlaybackSourceModeSection: View {
                 ? String(localized: "当前没有启用的自定义音源，歌曲将无法播放。")
                 : String(localized: "当前没有启用的自定义音源，只会使用官方接口。")
         }
+        if settings.playbackSourceMode == .ownOnly {
+            return text + String(localized: "只有原来源的下载与缓存会从本地播放；在音源优选里手动选的来源不受此限制。")
+        }
         return text + String(localized: "已下载和已缓存的歌曲优先从本地播放。")
     }
 }

@@ -158,6 +158,10 @@ final class PluginManager: ObservableObject {
     /// Plugins that were starting when the app last quit unexpectedly:
     /// skipped until the user starts them again.
     @Published private(set) var crashedPlugins: Set<String> = []
+    /// Plugins whose JS stopped answering (synchronous loop): not started
+    /// automatically again until the user restarts them by hand (B-04).
+    @Published private(set) var stuckPlugins: Set<String> =
+        Set(UserDefaults.standard.stringArray(forKey: "plugins.stuck") ?? [])
 
     private var runtimes: [String: PluginRuntime] = [:]
     private var platforms: [String: ScriptPlatform] = [:]
@@ -214,7 +218,9 @@ final class PluginManager: ObservableObject {
                 Self.log.error("plugins=\(crashed.sorted().joined(separator: ","), privacy: .public) were starting when the app quit; skipped")
                 RunLog.warning(.plugin, "上次启动插件时应用意外退出，已暂停：\(crashed.sorted().joined(separator: "、"))")
             }
-            let starts = plugins.filter { $0.isApproved && !crashed.contains($0.id) && isInUse($0) }.compactMap { start($0.id) }
+            let starts = plugins.filter {
+                $0.isApproved && !crashed.contains($0.id) && !stuckPlugins.contains($0.id) && isInUse($0)
+            }.compactMap { start($0.id) }
             for start in starts { await start.value }
             isBootstrapped = true
         }
@@ -272,6 +278,12 @@ final class PluginManager: ObservableObject {
 
     private func isInUse(_ plugin: InstalledPlugin) -> Bool {
         plugin.manifest.sources.contains { state(of: $0.id) != .disabled }
+    }
+
+    /// Declared hosts of the plugin serving a source, for rename
+    /// eligibility evidence (audit C-04). Nil when not installed.
+    func manifestHosts(forSource source: String) -> [String]? {
+        owner(ofSource: source)?.manifest.hosts
     }
 
     /// The plugin that serves a source id, if one is installed.
@@ -357,8 +369,13 @@ final class PluginManager: ObservableObject {
     // MARK: - Running
 
     @discardableResult
-    func start(_ id: String) -> Task<Void, Never>? {
+    func start(_ id: String, manual: Bool = false) -> Task<Void, Never>? {
         guard let plugin = plugin(id), plugin.isApproved, runtimes[id] == nil else { return nil }
+        if stuckPlugins.contains(id), !manual {
+            statuses[id] = .failed(String(localized: "插件无响应（可能陷入死循环），已停用；请手动重启或卸载"))
+            return nil
+        }
+        if manual { setStuck(id, false) }
         let directory = plugin.isDevelopment ? developmentDirectory(of: plugin) : PluginDirectories.package(id)
         let runtime = PluginRuntime(manifest: plugin.manifest, directory: directory, dataDirectory: PluginDirectories.data(id),
                                     legacyKeys: plugin.legacyKeys)
@@ -367,6 +384,15 @@ final class PluginManager: ObservableObject {
         }
         runtime.onLog = { [weak self] level, message in
             Task { @MainActor in self?.record(id, level, message) }
+        }
+        runtime.onStuck = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.setStuck(id, true)
+                self.stop(id)
+                self.statuses[id] = .failed(String(localized: "插件无响应（可能陷入死循环），已停用；请手动重启或卸载"))
+                RunLog.error(.plugin, "插件 \(id) 无响应，已停用")
+            }
         }
         runtimes[id] = runtime
         statuses[id] = .starting
@@ -411,7 +437,12 @@ final class PluginManager: ObservableObject {
 
     func restart(_ id: String) {
         stop(id)
-        start(id)
+        start(id, manual: true)
+    }
+
+    private func setStuck(_ id: String, _ stuck: Bool) {
+        if stuck { stuckPlugins.insert(id) } else { stuckPlugins.remove(id) }
+        UserDefaults.standard.set(stuckPlugins.sorted(), forKey: "plugins.stuck")
     }
 
     private func registered(_ source: String, _ registration: PluginSourceRegistration, plugin id: String) {
@@ -537,10 +568,36 @@ final class PluginManager: ObservableObject {
     }
 
     nonisolated func stage(directory: URL, origin: InstalledPlugin.Origin) async throws -> StagedPlugin {
-        let manifestData = try Data(contentsOf: directory.appendingPathComponent("plugin.json"))
+        // No symlinks and bounded totals: a staged directory must be
+        // exactly the files the digest covers, nothing reached through
+        // a link outside it.
+        var totalBytes = 0
+        var fileCount = 0
+        if let enumerator = FileManager.default.enumerator(
+            at: directory, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]) {
+            for case let file as URL in enumerator {
+                let values = try? file.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
+                guard values?.isSymbolicLink != true else {
+                    throw PluginArchive.Failure.unsafePath(file.lastPathComponent)
+                }
+                if values?.isRegularFile == true {
+                    fileCount += 1
+                    totalBytes += values?.fileSize ?? 0
+                    guard fileCount <= 1024, totalBytes <= PluginArchive.sizeLimit * 2 else {
+                        throw PluginArchive.Failure.tooLarge
+                    }
+                }
+            }
+        }
+        let manifestURL = directory.appendingPathComponent("plugin.json")
+        let manifestSize = (try? manifestURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard manifestSize <= 1024 * 1024 else { throw PluginArchive.Failure.tooLarge }
+        let manifestData = try Data(contentsOf: manifestURL)
         let manifest = try JSONDecoder().decode(PluginManifest.self, from: manifestData)
         try manifest.validate()
-        guard FileManager.default.fileExists(atPath: directory.appendingPathComponent(manifest.main).path) else {
+        let mainURL = directory.appendingPathComponent(manifest.main).standardizedFileURL
+        guard mainURL.path.hasPrefix(directory.standardizedFileURL.path + "/"),
+              FileManager.default.fileExists(atPath: mainURL.path) else {
             throw InstallError.missingMain
         }
         let digest = try PluginArchive.digest(of: directory)
@@ -559,7 +616,11 @@ final class PluginManager: ObservableObject {
     /// Moves a staged plugin into place. New plugins start disabled; an
     /// update of a running plugin keeps running only if its content is unchanged.
     @discardableResult
-    func install(_ staged: StagedPlugin) throws -> InstalledPlugin {
+    func install(_ staged: StagedPlugin, clearOldData: Bool = false) throws -> InstalledPlugin {
+        // What was confirmed is what installs: re-digest at move time.
+        guard try PluginArchive.digest(of: staged.directory) == staged.digest else {
+            throw InstallError.digestMismatch
+        }
         let id = staged.manifest.id
         stop(id)
         let target = PluginDirectories.package(id)
@@ -571,7 +632,10 @@ final class PluginManager: ObservableObject {
         }
         var installed = InstalledPlugin(manifest: staged.manifest, digest: staged.digest, origin: staged.origin, installedAt: Date(),
                                         pinnedKey: staged.replacing?.pinnedKey ?? staged.signature?.publicKey,
-                                        approvedDigest: staged.replacing?.approvedDigest, legacyGrants: staged.replacing?.legacyGrants ?? [],
+                                        approvedDigest: staged.replacing?.approvedDigest,
+                                        // Legacy hand-over is re-confirmed on
+                                        // every update, never inherited (B-11).
+                                        legacyGrants: [],
                                         signedBy: staged.signature?.publicKey)
         if !installed.isApproved { installed.approvedDigest = staged.replacing?.approvedDigest }
         plugins.removeAll { $0.id == id }
@@ -579,6 +643,7 @@ final class PluginManager: ObservableObject {
         plugins.sort { $0.manifest.name.localized.localizedStandardCompare($1.manifest.name.localized) == .orderedAscending }
         updates[id] = nil
         save()
+        if clearOldData { clearData(id, restarting: false) }
         if installed.isApproved, isInUse(installed) { start(id) }
         return installed
     }
@@ -610,22 +675,63 @@ final class PluginManager: ObservableObject {
         guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)), url.scheme == "https" else {
             throw InstallError.download(String(localized: "只支持 https 地址"))
         }
-        let data = try await Self.download(url)
-        let origin: InstalledPlugin.Origin = index.map { .index(index: $0, url: address) } ?? .url(address)
+        let (data, finalURL) = try await Self.download(url)
+        // The confirmation sheet shows where the bytes actually came
+        // from, sanitised of any token in the pasted address (B-10/B-20).
+        let shown = MusicFreePackage.sanitizedOrigin(finalURL.absoluteString)
+        let origin: InstalledPlugin.Origin = index.map { .index(index: $0, url: shown) } ?? .url(shown)
         return try await stage(data, origin: origin, expectedSHA256: expectedSHA256)
     }
 
-    private nonisolated static func download(_ url: URL) async throws -> Data {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 30
-        let session = URLSession(configuration: configuration)
+    /// Downloads a MusicFree single-file plugin from an https address the
+    /// user pasted and stages it as a synthesised Coda package
+    /// (`MusicFreePackage`). The script is not executed here: static
+    /// extraction proves its platform and host allowlist, then the ordinary
+    /// confirmation sheet shows the hosts and binds approval to the digest.
+    func stageMusicFree(remote address: String) async throws -> StagedPlugin {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), url.scheme == "https", url.host != nil else {
+            throw InstallError.download(String(localized: "只支持 https 地址"))
+        }
+        let (data, finalURL) = try await Self.download(url, limit: MusicFreePackage.sizeLimit)
+        guard let source = String(data: data, encoding: .utf8) else {
+            throw MusicFreePackage.Failure.notText
+        }
+        let package = try MusicFreePackage.make(source: source, origin: finalURL.absoluteString)
+        let directory = PluginDirectories.staging.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let manifestData = try JSONEncoder().encode(package.manifest)
+            try manifestData.write(to: directory.appendingPathComponent("plugin.json"))
+            try Data(package.mainScript.utf8).write(to: directory.appendingPathComponent(package.manifest.main))
+            return try await stage(directory: directory,
+                                   origin: .url(MusicFreePackage.sanitizedOrigin(finalURL.absoluteString)))
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    /// Streamed with a hard cap (B-05); every redirect hop must stay
+    /// https on a public host (B-10). Returns the final URL so the
+    /// confirmation sheet can show the real source.
+    private nonisolated static func download(_ url: URL, limit: Int = PluginArchive.sizeLimit) async throws -> (Data, URL) {
+        let session = BoundedNetworking.session(timeout: 30, resourceTimeout: 120)
         defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(from: url)
+        let (data, response) = try await BoundedNetworking.data(
+            session: session, request: URLRequest(url: url), limit: limit,
+            redirect: { _, request in
+                guard let target = request.url, target.scheme == "https",
+                      NetworkAddressGuard.isPublicHTTP(target) else { return nil }
+                return request
+            })
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw InstallError.download("HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
         }
-        guard data.count <= PluginArchive.sizeLimit else { throw PluginArchive.Failure.tooLarge }
-        return data
+        guard let finalURL = response.url, finalURL.scheme == "https" else {
+            throw InstallError.download(String(localized: "下载地址被重定向到非 https 地址，已拒绝"))
+        }
+        return (data, finalURL)
     }
 
     /// `synced`: another device uninstalled it, so this one has nothing to tell.
@@ -634,6 +740,7 @@ final class PluginManager: ObservableObject {
         guard let plugin = plugin(id) else { return }
         if !synced, !plugin.isDevelopment { SyncService.shared.recordRemoval(id, from: .plugins) }
         setAwaitingApproval(id, nil)
+        setStuck(id, false)
         for source in plugin.manifest.sources { states[source.id] = nil }
         plugins.removeAll { $0.id == id }
         if !plugin.isDevelopment { try? FileManager.default.removeItem(at: PluginDirectories.package(id)) }
@@ -693,7 +800,7 @@ final class PluginManager: ObservableObject {
             var name: String?
             var plugins: [PluginIndex.Entry]
         }
-        let data = try await download(url)
+        let (data, _) = try await download(url, limit: 4 * 1024 * 1024)
         let document = try JSONDecoder().decode(Document.self, from: data)
         return PluginIndex(url: url.absoluteString, name: document.name ?? url.host ?? url.absoluteString,
                            entries: document.plugins, fetchedAt: Date())
@@ -705,7 +812,10 @@ final class PluginManager: ObservableObject {
         for plugin in plugins where !plugin.isDevelopment {
             let installed = SemanticVersion(plugin.manifest.version)
             for index in indexes {
+                // An update offer without a digest is not offered: the
+                // index must bind the bytes it pushes (B-21).
                 guard let entry = index.entries.first(where: { $0.id == plugin.id }),
+                      entry.sha256?.isEmpty == false,
                       let offered = SemanticVersion(entry.version), let installed, offered > installed else { continue }
                 if let current = found[plugin.id], let currentVersion = SemanticVersion(current.version), currentVersion >= offered { continue }
                 found[plugin.id] = entry
@@ -719,7 +829,9 @@ final class PluginManager: ObservableObject {
         struct Offer: Decodable { var version: String; var url: String; var sha256: String? }
         for plugin in plugins where !plugin.isDevelopment && updates[plugin.id] == nil {
             guard let address = plugin.manifest.updateURL, let url = URL(string: address), url.scheme == "https",
-                  let data = try? await Self.download(url), let offer = try? JSONDecoder().decode(Offer.self, from: data),
+                  let (data, _) = try? await Self.download(url, limit: 1024 * 1024),
+                  let offer = try? JSONDecoder().decode(Offer.self, from: data),
+                  offer.sha256?.isEmpty == false,
                   let offered = SemanticVersion(offer.version), let installed = SemanticVersion(plugin.manifest.version),
                   offered > installed else { continue }
             updates[plugin.id] = .init(id: plugin.id, name: plugin.manifest.name.localized, version: offer.version,
@@ -813,6 +925,15 @@ final class PluginManager: ObservableObject {
 
     /// The user's one confirmation: enables the waiting plugins, and from now
     /// on whatever they enable on another device.
+    var trustsSyncedPlugins: Bool { UserDefaults.standard.bool(forKey: Self.trustsSyncedKey) }
+
+    /// Revokes the standing trust: future synced plugins wait for
+    /// confirmation again (audit B-18).
+    func revokeSyncedTrust() {
+        UserDefaults.standard.set(false, forKey: Self.trustsSyncedKey)
+        RunLog.info(.plugin, "已撤销同步插件的自动启用信任")
+    }
+
     func approveSyncedPlugins() {
         UserDefaults.standard.set(true, forKey: Self.trustsSyncedKey)
         let waiting = pluginsAwaitingApproval.map(\.id)

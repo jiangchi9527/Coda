@@ -424,6 +424,10 @@ struct SongURLData: Decodable, Hashable {
     let time: Int
     let code: Int?
     let md5: String?
+    /// Sanitised request headers the address needs (`StreamHeaders`). Never
+    /// decoded from a server answer — only a plugin's stream, via
+    /// `PlatformCatalogStore.songURLs`, may attach them.
+    var headers: [String: String] = [:]
 
     /// Some URL responses omit `level`; use the returned encoding/bitrate,
     /// never the requested preference, to label the stream in that case.

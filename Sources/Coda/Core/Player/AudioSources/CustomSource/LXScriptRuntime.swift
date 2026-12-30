@@ -55,7 +55,7 @@ final class LXScriptRuntime: @unchecked Sendable {
     private var context: JSContext?
     private var initContinuation: CheckedContinuation<Capabilities, Error>?
     private var calls: [String: CheckedContinuation<String, Error>] = [:]
-    private var tasks: [String: URLSessionTask] = [:]
+    private var tasks: [String: Task<Void, Never>] = [:]
     private var isClosed = false
 
     init(name: String) {
@@ -257,18 +257,37 @@ final class LXScriptRuntime: @unchecked Sendable {
 
     private func perform(_ data: [String: Any]) {
         guard let id = data["id"] as? String else { return }
+        // LX scripts are user-imported, but they still may not aim the
+        // host at the local network (audit A-02).
         guard let address = data["url"] as? String, let url = Self.url(address),
-              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+              NetworkAddressGuard.isPublicHTTP(url), tasks.count < 32 else {
             callJS("response", ["id": id, "error": "Invalid URL"])
             return
         }
         var request = URLRequest(url: url)
         let method = (data["method"] as? String ?? "GET").uppercased()
+        guard method.count <= 16,
+              method.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "-" }) else {
+            callJS("response", ["id": id, "error": "Invalid method"])
+            return
+        }
         request.httpMethod = method
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         if let timeout = data["timeout"] as? Double, timeout > 0 { request.timeoutInterval = min(timeout / 1000, 60) }
-        for (field, value) in data["headers"] as? [String: Any] ?? [:] where !(value is NSNull) {
-            request.setValue(String(describing: value), forHTTPHeaderField: field)
+        let rawHeaders = data["headers"] as? [String: Any] ?? [:]
+        var headerBytes = 0
+        for (field, value) in rawHeaders.prefix(64) where !(value is NSNull) {
+            // Script output is untrusted: a CR/LF in a value would split
+            // the request into a second one nobody approved. Framing
+            // headers belong to the host stack.
+            if ["host", "connection", "content-length", "transfer-encoding"]
+                .contains(field.lowercased().trimmingCharacters(in: .whitespaces)) { continue }
+            let text = String(describing: value)
+            headerBytes += field.count + text.count
+            guard headerBytes <= 32 * 1024,
+                  text.isEmpty ? StreamHeaders.isValidField(name: field, value: "x")
+                               : StreamHeaders.isValidField(name: field, value: text) else { continue }
+            request.setValue(text, forHTTPHeaderField: field)
         }
         if let body = data["body"], !(body is NSNull) {
             if let text = body as? String {
@@ -289,37 +308,47 @@ final class LXScriptRuntime: @unchecked Sendable {
             if request.value(forHTTPHeaderField: "Content-Type") == nil {
                 request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             }
+               if let body = request.httpBody, body.count > 16 * 1024 * 1024 {
+            callJS("response", ["id": id, "error": "Request body too large"])
+            return
         }
         let binary = data["binary"] as? Bool == true
-        let task = session.dataTask(with: request) { [weak self] body, response, error in
+        let session = session
+        let task = Task { [weak self] in
+            let result: Result<(Data, URLResponse), Error>
+            do {
+                result = .success(try await BoundedNetworking.data(
+                    session: session, request: request, limit: 16 * 1024 * 1024))
+            } catch {
+                result = .failure(error)
+            }
             self?.queue.async { [weak self] in
                 guard let self, self.tasks.removeValue(forKey: id) != nil else { return }
-                if let error {
+                switch result {
+                case .failure(let error):
                     self.callJS("response", ["id": id, "error": error.localizedDescription])
-                    return
+                case .success(let (body, response)):
+                    let http = response as? HTTPURLResponse
+                    var payload: [String: Any] = [
+                        "statusCode": http?.statusCode ?? 0,
+                        "statusMessage": HTTPURLResponse.localizedString(forStatusCode: http?.statusCode ?? 0),
+                        "headers": (http?.allHeaderFields ?? [:]).reduce(into: [String: String]()) {
+                            $0[String(describing: $1.key).lowercased()] = String(describing: $1.value)
+                        },
+                    ]
+                    if binary {
+                        payload["bodyBase64"] = body.base64EncodedString()
+                    } else {
+                        payload["body"] = String(data: body, encoding: .utf8) ?? String(decoding: body, as: UTF8.self)
+                    }
+                    self.callJS("response", ["id": id, "response": payload])
                 }
-                let http = response as? HTTPURLResponse
-                let body = body ?? Data()
-                var payload: [String: Any] = [
-                    "statusCode": http?.statusCode ?? 0,
-                    "statusMessage": HTTPURLResponse.localizedString(forStatusCode: http?.statusCode ?? 0),
-                    "headers": (http?.allHeaderFields ?? [:]).reduce(into: [String: String]()) {
-                        $0[String(describing: $1.key).lowercased()] = String(describing: $1.value)
-                    },
-                ]
-                if binary {
-                    payload["bodyBase64"] = body.base64EncodedString()
-                } else {
-                    // Parsed by the script's own engine, like LX: numbers and key
-                    // order survive unchanged.
-                    payload["body"] = String(data: body, encoding: .utf8) ?? String(decoding: body, as: UTF8.self)
-                }
-                self.callJS("response", ["id": id, "response": payload])
             }
         }
         tasks[id] = task
-        task.resume()
     }
+
+}
 
     /// Scripts build addresses with unescaped spaces or Chinese names; `URL(string:)`
     /// rejects those before iOS 17.

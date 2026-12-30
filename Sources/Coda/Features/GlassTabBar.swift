@@ -224,6 +224,7 @@ struct LegacyTabSurface: ViewModifier {
 /// tab view owns their Liquid Glass surface and adding another material creates
 /// a visibly nested card.
 struct IOSMiniPlayerBar: View {
+    @ObservedObject private var localLibrary = LocalLibraryStore.shared
     enum Presentation {
         case bottomAccessory
         case inlineAccessory
@@ -304,7 +305,7 @@ struct IOSMiniPlayerBar: View {
                 .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(player.currentTrack?.name ?? String(localized: "未在播放"))
+                Text(player.currentTrack?.displayTitle ?? String(localized: "未在播放"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(ink ?? .primary)
                     .lineLimit(1)
@@ -332,7 +333,7 @@ struct IOSMiniPlayerBar: View {
     private let controlIconSize: CGFloat = 20
 
     private var nowPlayingAccessibilityLabel: String {
-        let title = player.currentTrack?.name ?? String(localized: "正在播放")
+        let title = player.currentTrack?.displayTitle ?? String(localized: "正在播放")
         guard let artist = player.currentTrack?.artistNames, !artist.isEmpty else {
             return title
         }

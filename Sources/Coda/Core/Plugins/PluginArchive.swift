@@ -39,17 +39,32 @@ enum PluginArchive {
             if tops.count == 1, let top = tops.first, names.contains("\(top)/plugin.json") { return top + "/" }
             return ""
         }()
+        guard entries.count <= 1024 else { throw Failure.tooLarge }
         var total = 0
+        var seen: Set<String> = []
         for entry in entries {
             guard !entry.name.hasSuffix("/"), !entry.name.hasPrefix("__MACOSX/"), entry.name.hasPrefix(prefix) else { continue }
             let relative = String(entry.name.dropFirst(prefix.count))
             let parts = relative.split(separator: "/")
-            guard !relative.hasPrefix("/"), !parts.contains(".."), !parts.isEmpty, !relative.contains("\\") else {
+            // Dot files/directories are refused outright: they used to be
+            // installed but excluded from the digest, so an update could
+            // change the entry script without re-confirmation (B-03).
+            guard !relative.hasPrefix("/"), !parts.contains(".."), !parts.isEmpty, !relative.contains("\\"),
+                  !parts.contains(where: { $0.hasPrefix(".") }) else {
                 throw Failure.unsafePath(entry.name)
             }
-            let content = try contents(of: entry, in: data)
-            total += content.count
+            // Duplicate names (case-insensitively, as the filesystem
+            // sees them) would let a later entry silently replace an
+            // earlier one after the digest was shown.
+            guard seen.insert(relative.lowercased()).inserted else {
+                throw Failure.unsafePath(entry.name)
+            }
+            // Check the declared size before inflating, and cap each entry
+            // so one entry cannot expand far past the package limit (B-05).
+            guard entry.size <= sizeLimit else { throw Failure.tooLarge }
+            total += entry.size
             guard total <= sizeLimit * 2 else { throw Failure.tooLarge }
+            let content = try contents(of: entry, in: data)
             let target = directory.appendingPathComponent(relative)
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try content.write(to: target)
@@ -69,7 +84,9 @@ enum PluginArchive {
             var relative = url.standardizedFileURL.path
             if relative.hasPrefix(base) { relative = String(relative.dropFirst(base.count)) }
             relative = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard relative != signatureFile, !relative.hasPrefix("."), !relative.contains("/.") else { continue }
+            // Every file but the signature counts, dot files included:
+            // approval and signatures must bind to what will run (B-03).
+            guard relative != signatureFile else { continue }
             let hash = SHA256.hash(data: try Data(contentsOf: url))
             lines.append(relative + "\u{0}" + Data(hash).hexString)
         }
@@ -90,7 +107,6 @@ enum PluginArchive {
             var relative = url.standardizedFileURL.path
             if relative.hasPrefix(base) { relative = String(relative.dropFirst(base.count)) }
             relative = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard !relative.hasPrefix("."), !relative.contains("/.") else { continue }
             files[relative] = try Data(contentsOf: url)
         }
         return files
@@ -101,7 +117,8 @@ enum PluginArchive {
         guard files.values.reduce(0, { $0 + $1.count }) <= sizeLimit * 2 else { throw Failure.tooLarge }
         for (relative, content) in files {
             let parts = relative.split(separator: "/")
-            guard !relative.hasPrefix("/"), !parts.contains(".."), !parts.isEmpty, !relative.contains("\\") else {
+            guard !relative.hasPrefix("/"), !parts.contains(".."), !parts.isEmpty, !relative.contains("\\"),
+                  !parts.contains(where: { $0.hasPrefix(".") }) else {
                 throw Failure.unsafePath(relative)
             }
             let target = directory.appendingPathComponent(relative)

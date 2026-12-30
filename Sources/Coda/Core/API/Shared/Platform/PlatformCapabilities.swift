@@ -216,6 +216,8 @@ struct PlatformStream {
     var size: Int? = nil
     var format: String? = nil
     var level: String? = nil
+    /// Sanitised request headers the address needs (`StreamHeaders`).
+    var headers: [String: String] = [:]
 }
 
 /// `.playback`: stream URLs.

@@ -120,7 +120,7 @@ actor CustomSourceSongSearch {
         request.setValue("0146921", forHTTPHeaderField: "channel")
         request.setValue("Mozilla/5.0 (Linux; U; Android 11.0.0; zh-cn; MI 11 Build/OPR1.170623.032) AppleWebKit/534.30 (KHTML, like Gecko) Version/4.0 Mobile Safari/534.30",
                          forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await BoundedNetworking.data(session: session, request: request, limit: 4 * 1024 * 1024)
         guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false,
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AudioSourceMiss.noStream(String(localized: "咪咕音乐搜索失败"))

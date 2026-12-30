@@ -83,8 +83,8 @@ enum ContentDecryption {
     /// fragment, the query, the file's tail, or asked of QQ Music by name);
     /// nil when it is not one, or when it is Qishui's (whose key is checked);
     /// throws when it is one whose key cannot be found.
-    static func findKey(_ url: URL) async throws -> (url: URL, decryptor: StreamDecryptor)? {
-        try await EncryptedAudio.keyed(url)
+    static func findKey(_ url: URL, headers: [String: String] = [:]) async throws -> (url: URL, decryptor: StreamDecryptor)? {
+        try await EncryptedAudio.keyed(url, headers: headers)
     }
 
     /// The decryption for an address that carries a key; nil when it carries none.
@@ -93,14 +93,16 @@ enum ContentDecryption {
     /// Prepares an address for playback: QMC and fast-start Qishui streams
     /// verify their key/header and stream-decrypt on the fly (non-fast-start
     /// Qishui falls back to a whole decrypted local copy).
-    static func prepareForPlayback(_ url: URL) async throws -> URL {
-        try await EncryptedAudio.prepareForPlayback(url)
+    static func prepareForPlayback(_ url: URL, headers: [String: String] = [:]) async throws -> URL {
+        try await EncryptedAudio.prepareForPlayback(url, headers: headers)
     }
 
     /// A playable local copy: an encrypted file is downloaded whole and decrypted
     /// to a local copy (the last few kept for replays); anything else is
     /// returned as it is.
-    static func playable(_ url: URL) async throws -> URL { try await EncryptedAudio.playable(url) }
+    static func playable(_ url: URL, headers: [String: String] = [:]) async throws -> URL {
+        try await EncryptedAudio.playable(url, headers: headers)
+    }
 
     static func qmcDecryptor(ekey: String) throws -> StreamDecryptor { try QMCDecryptor(ekey: ekey) }
 

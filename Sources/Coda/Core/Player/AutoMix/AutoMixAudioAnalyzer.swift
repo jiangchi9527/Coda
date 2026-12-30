@@ -797,7 +797,8 @@ actor AutoMixAudioAnalyzer {
             return try await decodeSamples(
                 from: request.source.url,
                 startTime: startTime,
-                duration: duration
+                duration: duration,
+                headers: request.source.headers
             )
         } catch {
             try Task.checkCancellation()
@@ -831,9 +832,15 @@ actor AutoMixAudioAnalyzer {
         let temporaryURL: URL
         let response: URLResponse
         do {
+            var downloadRequest = URLRequest(url: request.source.url)
+            for (field, value) in request.source.headers {
+                downloadRequest.setValue(value, forHTTPHeaderField: field)
+            }
             (temporaryURL, response) =
-                try await URLSession.shared.download(
-                    from: request.source.url
+                try await BoundedNetworking.download(
+                    session: BoundedNetworking.session(timeout: 30, resourceTimeout: 600),
+                    request: downloadRequest,
+                    limit: 512 * 1024 * 1024
                 )
         } catch let error as URLError
             where error.code == .cancelled {
@@ -913,9 +920,11 @@ actor AutoMixAudioAnalyzer {
     private func decodeSamples(
         from url: URL,
         startTime: TimeInterval,
-        duration: TimeInterval
+        duration: TimeInterval,
+        headers: [String: String] = [:]
     ) async throws -> [Float] {
-        let asset = AVURLAsset(url: url)
+        let asset = headers.isEmpty || url.isFileURL ? AVURLAsset(url: url)
+            : AVURLAsset(url: url, options: [AVURLAssetHTTPHeaderFieldsKey: headers])
         let tracks = try await asset.loadTracks(
             withMediaType: .audio
         )

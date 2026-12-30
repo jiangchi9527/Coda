@@ -160,14 +160,16 @@ CODA_PLUGIN_DEV_DIR=~/hello-music swift run
 | `net` | `coda.net.*` |
 | `storage` | `coda.storage` |
 | `secrets` | `coda.secrets`（读写自己的槽位） |
-| `ui.web` | `coda.ui.openWebSession`、`coda.ui.openPage` |
+| `ui.web` | `coda.ui.openWebSession`、`coda.ui.openPage`、`coda.ui.openExternal` |
 | `files.pick` | `coda.files.pick` |
 
 没声明就调用会抛 `permission-denied`。其余 API 不需要权限。
 
 **域名**
 
-`example.com` 只匹配它自己；`*.example.com` 匹配它自己和所有子域名；`*` 匹配任意网站，安装确认时会显示「可访问任意网站」。只写实际用到的域名，用户在确认页上会逐条看到。重定向到未列出的域名时不会跟随，插件收到的是那个 3xx 响应本身。音频地址和封面由播放器和图片组件加载，不受 `hosts` 限制。
+`example.com` 只匹配它自己；`*.example.com` 匹配它自己和所有子域名（确认页会写明含所有子域名）；`*` 匹配任意网站，安装确认时会显示「可访问任意网站」。`*.com` 这类过宽通配、私网/局域网地址（`127.0.0.1`、`192.168.…`、`*.local` 等）会被拒绝。只写实际用到的域名，用户在确认页上会逐条看到。请求只允许默认端口；`http` 只允许访问已声明域名且确认页会披露（新插件请用 `https`）。重定向到未列出的域名、降级到 `http` 或指向私网时不会跟随，插件收到的是那个 3xx 响应本身。音频地址和封面由播放器加载，不受 `hosts` 限制，但私网/局域网地址同样会被拒绝。`mf.` 开头的 source id 保留给 MusicFree 合成包，原生插件声明会被拒绝。
+
+请求与响应都有大小上限：`coda.net.fetch`/`upload` 的响应最多 16 MB、请求体最多 16 MB，超限会取消并抛错；并发请求数也有限。插件脚本长时间无响应会被判定为卡死并停用（下次启动不自动运行，用户可手动重启），不要写死循环或长时间同步计算。
 
 ## 4. 运行环境
 
@@ -565,7 +567,7 @@ await page.close();
 "legacy": { "kugou": { "keychain": ["beans.kugou.auth.v2"] } }
 ```
 
-用户同意后，用 `coda.secrets.legacy('beans.kugou.auth.v2')` 读取，只读。用户可以拒绝，此时调用会抛错，要有退路。
+用户同意后，用 `coda.secrets.legacy('beans.kugou.auth.v2')` 读取，只读。用户可以拒绝，此时调用会抛错，要有退路。key 必须包含对应平台段（如 `beans.kugou.auth.v2`）；`music.*`（含保存全部账号的条目）永远不会交出。确认页会逐条列出要交出的条目且默认不勾选；插件更新时要重新确认，不继承旧授权。
 
 ## 9. 播放与加密音频
 
@@ -582,7 +584,7 @@ await page.close();
 
 - **返回实际拿到的音质。** 请求无损但平台只给 320k 时，`quality` 写 `exhigh`。界面按这个值显示。
 - 不返回 `quality` 时，宿主会当作请求的音质。
-- 播放地址不能附带自定义请求头，需要 `Referer` 等请求头才能访问的地址无法播放。
+- 播放地址可以附带请求头：返回 `headers: { Referer: 'https://…' }`（或 `userAgent: '…'` 简写），宿主在播放、预加载和下载这个地址时都会带上。只认白名单：`Referer`、`User-Agent`、`Origin`、`Accept`、`Accept-Language` 和普通的 `X-` 开头的头；`Host`、`Cookie`、`Authorization`、分帧类头（`Content-Length`、`Range` 等）、路由覆盖类 `X-` 头（`X-Forwarded-*`、`X-Original-Host` 等）、凭证形 `X-` 头（`X-Api-Key`、`X-Auth-Token` 等）和含控制字符的值会被丢弃。需要带登录态调接口时用 `coda.net.fetch`（受 `hosts` 白名单约束），不要把凭证塞进播放地址的请求头。
 - 每首歌可用音质不同时，实现 `qualityOptions(song)`，返回 `[{ quality, title, restriction, actual }]`；`restriction` 是不可用的原因。不实现则使用 `qualities`。
 
 | 常量 | 作用 |
@@ -668,7 +670,7 @@ await res.json();                 // 或 text()、bytes()、arrayBuffer()
 - 有请求体时默认 `POST`，否则 `GET`。
 - HTTP 错误状态不会抛错，要自己检查 `res.ok`。只有连接失败才抛 `network`。
 - `text()` 按响应声明的字符集解码，支持 GBK。响应头没声明时，用 `new TextDecoder('gbk').decode(await res.bytes())`。
-- 默认自动保存和携带 Cookie，重启后仍在。自己设置了 `Cookie` 请求头时，不再附加罐里的。
+- 默认自动保存和携带 Cookie，重启后仍在，每个插件一个罐、互不串扰。自己设置了 `Cookie` 请求头时，宿主会把这些 Cookie 记进罐里（只记在该域名下，https 下记为 Secure），并与罐里已有的合并发送（自己写的同名优先）；之后不写 `Cookie` 头的请求也会自动带上。传 `cookies: false` 则两个方向都关：不带罐里的、也不保存。重定向时中间响应的 `Set-Cookie` 同样入罐；跨域名重定向不会把上一个域名的 `Cookie`/`Authorization` 带过去。
 - `coda.net.cookies` 提供 `list`、`get`、`set`、`remove`、`clear`。`res.headers.getSetCookie()` 只给出 `name=value`，不含有效期等属性。
 
 上传文件：
@@ -723,7 +725,7 @@ coda.codec.concat(a, 'b', c);
 | `coda.files.describe(file)` | `{ name, extension, size, md5, isAudio, title, artist, album, durationMs }` |
 | `coda.files.read(file, offset, length)` | 读取字节，一次最多 16 MB，不写 `length` 时为 4 MB |
 | `coda.ui.toast(text)` | 短提示，前面会带插件名 |
-| `coda.ui.openExternal(url)` | 在系统浏览器打开 |
+| `coda.ui.openExternal(url)` | 在系统浏览器打开（需 `ui.web` 权限；只允许公网 http/https） |
 | `coda.device` | `platform`（`macos` / `ios`）、`osVersion`、`appVersion`、`language`、`deviceId`（每个插件、每台设备不同的随机值） |
 | `coda.i18n.text(key, values)` | 取 `locales/<语言>.json` 里的文字，`{name}` 会被替换 |
 | `coda.log.debug / info / warn / error` | 日志。`warn` 和 `error` 显示在插件详情页 |

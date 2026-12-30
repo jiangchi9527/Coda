@@ -33,8 +33,18 @@ enum JSONValue: Hashable, Sendable, Codable {
         }
     }
 
-    /// From a `JSONSerialization` value; nil for anything JSON cannot hold.
+    /// From a `JSONSerialization` value; nil for anything JSON cannot
+    /// hold, or for nesting past a sane depth / node budget (a plugin
+    /// result must not stack-overflow the host, audit B-12).
     init?(any value: Any?) {
+        var budget = 100_000
+        guard let mapped = JSONValue(any: value, depth: 0, budget: &budget) else { return nil }
+        self = mapped
+    }
+
+    private init?(any value: Any?, depth: Int, budget: inout Int) {
+        budget -= 1
+        guard depth <= 64, budget >= 0 else { return nil }
         switch value {
         case nil, is NSNull: self = .null
         case let number as NSNumber:
@@ -42,25 +52,34 @@ enum JSONValue: Hashable, Sendable, Codable {
         case let string as String: self = .string(string)
         case let array as [Any]:
             var items: [JSONValue] = []
-            for item in array { guard let mapped = JSONValue(any: item) else { return nil }; items.append(mapped) }
+            for item in array {
+                guard let mapped = JSONValue(any: item, depth: depth + 1, budget: &budget) else { return nil }
+                items.append(mapped)
+            }
             self = .array(items)
         case let object as [String: Any]:
             var items: [String: JSONValue] = [:]
-            for (key, item) in object { guard let mapped = JSONValue(any: item) else { return nil }; items[key] = mapped }
+            for (key, item) in object {
+                guard let mapped = JSONValue(any: item, depth: depth + 1, budget: &budget) else { return nil }
+                items[key] = mapped
+            }
             self = .object(items)
         default: return nil
         }
     }
 
     /// As a `JSONSerialization` value.
-    var any: Any {
+    var any: Any { any(depth: 0) }
+
+    private func any(depth: Int) -> Any {
+        guard depth <= 64 else { return NSNull() }
         switch self {
         case .null: return NSNull()
         case .bool(let value): return value
         case .number(let value): return value.rounded() == value && abs(value) < 1e15 ? Int(value) as Any : value
         case .string(let value): return value
-        case .array(let value): return value.map(\.any)
-        case .object(let value): return value.mapValues(\.any)
+        case .array(let value): return value.map { $0.any(depth: depth + 1) }
+        case .object(let value): return value.mapValues { $0.any(depth: depth + 1) }
         }
     }
 

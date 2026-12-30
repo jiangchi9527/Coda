@@ -14,9 +14,11 @@ struct PlaybackQueueSnapshot: Codable, Equatable {
 
     init(_ session: PlaybackSession) {
         accountID = session.accountID
-        queue = session.queue
-        orderedQueue = session.orderedQueue
-        playNext = session.playNext
+        // Synced queue copies carry no credential-shaped plugin data
+        // (audit C-03).
+        queue = session.queue.map(LocalLibraryStore.sanitized)
+        orderedQueue = session.orderedQueue.map(LocalLibraryStore.sanitized)
+        playNext = session.playNext.map(LocalLibraryStore.sanitized)
         source = session.source
         shuffled = session.shuffled
         automaticOrder = session.automaticOrder
@@ -86,7 +88,7 @@ struct PlaybackCheckpoint: Codable {
         accountID = session.accountID
         self.queueRevision = queueRevision
         currentIndex = session.currentIndex
-        currentTrack = session.currentTrack
+        currentTrack = LocalLibraryStore.sanitized(session.currentTrack)
         progress = session.progress
         repeatMode = session.repeatMode
     }

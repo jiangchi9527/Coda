@@ -29,6 +29,7 @@ private final class LikedSongsSources: ObservableObject {
 struct LikedSongsView: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
+    @ObservedObject private var localLibrary = LocalLibraryStore.shared
     @StateObject private var sources = LikedSongsSources()
     /// Nil lists every platform.
     @State private var selection: MusicProvider?
@@ -53,7 +54,16 @@ struct LikedSongsView: View {
         let provider = selection.flatMap { selected in lists.contains { $0.provider == selected } ? selected : nil }
         let shown = lists.filter { provider == nil || $0.provider == provider }
             .map { Source(provider: $0.provider, summary: $0.summary, content: sources.content(for: $0.summary.id)) }
-        let tracks = Self.merge(shown.map(\.content.orderedTracks))
+        // Local favorites join the same list: Bilibili songs kept on this
+        // device, and QQ/NetEase favorites still pending write-back.
+        // A song already in a platform list is not duplicated.
+        let platformTracks = Self.merge(shown.map(\.content.orderedTracks))
+        let platformKeys = Set(platformTracks.map { LocalLibraryStore.key(of: $0) })
+        let localTracks = localLibrary.favorites
+            .filter { provider == nil || $0.plugin == provider?.rawValue }
+            .filter { !platformKeys.contains($0.key) }
+            .map(\.track)
+        let tracks = localTracks + platformTracks
         // Search narrows the rows; playback still queues the whole sorted list.
         let queue = sort.tracks(tracks, matching: "")
         let displayed = sort.tracks(tracks, matching: filter)
@@ -82,8 +92,8 @@ struct LikedSongsView: View {
                 }
             }
         } content: {
-            if lists.isEmpty {
-                EmptyStateView(icon: "heart", title: "暂无喜欢的音乐", subtitle: "登录音乐平台后，可在这里查看各平台的红心歌曲")
+            if lists.isEmpty, tracks.isEmpty {
+                EmptyStateView(icon: "heart", title: "暂无喜欢的音乐", subtitle: "在任意歌曲上点星标即可收藏；B站歌曲保存在本机，不需要登录")
                     .frame(minHeight: 300)
             } else if isLoading {
                 MusicLibraryLoadingView()

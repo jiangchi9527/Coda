@@ -33,7 +33,8 @@ actor ImageCache {
     }
     private var inflight: [String: Request] = [:]
 
-    init(directory: URL = CodaPaths.imageCache, session: URLSession = .shared,
+    init(directory: URL = CodaPaths.imageCache,
+         session: URLSession = BoundedNetworking.session(timeout: 15, resourceTimeout: 120),
          lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = 256 * 1_024 * 1_024,
          now: @escaping @Sendable () -> Date = { Date() },
          offlineArtwork: @escaping @Sendable (URL) async -> Data? = { await ImageCache.loadOfflineArtwork(for: $0) }) {
@@ -108,7 +109,9 @@ actor ImageCache {
             let stale = resident?.image ?? exact ?? offline ?? preview
             var request = URLRequest(url: sourceURL)
             if stale != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
-            guard let (data, response) = try? await session.data(for: request),
+            guard NetworkAddressGuard.isPublicHTTP(sourceURL),
+                  let (data, response) = try? await BoundedNetworking.data(
+                      session: session, request: request, limit: 32 * 1024 * 1024),
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
                   let image = await Self.decoded(data, for: url) else { return stale }
             if generation == requestGeneration {

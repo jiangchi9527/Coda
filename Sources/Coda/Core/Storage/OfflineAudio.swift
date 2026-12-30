@@ -59,6 +59,13 @@ struct OfflineAudioIdentity: Codable, Hashable {
     var scopeDirectory: String {
         SHA256.hash(data: Data(accountScope.utf8)).map { String(format: "%02x", $0) }.joined()
     }
+
+    /// Whether this download came from the track's own source, for
+    /// `PlaybackSourceMode.ownOnly`. Downloads are mostly custom-sourced,
+    /// so they count as foreign unless the identity names the provider.
+    func isOwnSource(provider: MusicProvider) -> Bool {
+        source == provider.rawValue
+    }
 }
 
 struct OfflineAudioDescriptor: Codable, Equatable {
@@ -82,6 +89,10 @@ struct OfflineAudioDescriptor: Codable, Equatable {
 struct OfflineAudioResource {
     let descriptor: OfflineAudioDescriptor
     let url: URL
+    /// Sanitised request headers the address needs (`StreamHeaders`).
+    /// In-memory only: a resumed job re-resolves its address (and headers)
+    /// instead of persisting them beside the download catalog.
+    var headers: [String: String] = [:]
 }
 
 struct OfflineAudioRecord: Codable {

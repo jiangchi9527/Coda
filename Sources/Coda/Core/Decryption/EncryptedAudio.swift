@@ -57,7 +57,15 @@ enum EncryptedAudio {
     /// The address with its key, when it is an encrypted file; nil when it is
     /// not one, or when it is Qishui's, whose header is not encrypted (its key
     /// is checked here); throws when it is one whose key cannot be found.
-    static func keyed(_ url: URL) async throws -> (url: URL, decryptor: QMCDecryptor)? {
+    /// Exact QQ Music hosts only: `evilqq.com` / `qq.com.evil.example`
+    /// must not earn QQ referer headers or key lookups (audit A-16).
+    static func isQQHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "qq.com" || host.hasSuffix(".qq.com")
+            || host == "qqmusic.com" || host.hasSuffix(".qqmusic.com")
+    }
+
+    static func keyed(_ url: URL, headers: [String: String] = [:]) async throws -> (url: URL, decryptor: QMCDecryptor)? {
         if let spade = qishuiKey(in: url), !spade.isEmpty {
             _ = try QishuiAudio.key(from: spade)
             return nil
@@ -69,7 +77,7 @@ enum EncryptedAudio {
             return (carrying(key, plainURL), try QMCDecryptor(ekey: key))
         }
         guard key(in: url) != nil || looksEncrypted(plainURL) else { return nil }
-        var found = await embeddedKey(plainURL)
+        var found = await embeddedKey(plainURL, headers: headers)
         if found == nil { found = await qqKey(for: plainURL) }
         if let key = found {
             return (carrying(key, plainURL), try QMCDecryptor(ekey: key))
@@ -86,11 +94,13 @@ enum EncryptedAudio {
         return URLSession(configuration: configuration)
     }()
 
-    private static func embeddedKey(_ url: URL) async -> String? {
+    private static func embeddedKey(_ url: URL, headers: [String: String] = [:]) async -> String? {
         var request = URLRequest(url: url)
         request.setValue("bytes=-1024", forHTTPHeaderField: "Range")
         request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await session.data(for: request),
+        for (field, value) in downloadHeaders(for: url) { request.setValue(value, forHTTPHeaderField: field) }
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
+        guard let (data, response) = try? await BoundedNetworking.data(session: session, request: request, limit: 64 * 1024),
               let http = response as? HTTPURLResponse, http.statusCode == 206,
               let total = http.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap({ Int($0) })
         else { return nil }
@@ -101,7 +111,7 @@ enum EncryptedAudio {
     /// without an account, as LX Music scripts ask for it.
     private static func qqKey(for url: URL) async -> String? {
         let name = url.lastPathComponent
-        guard name.count > 4, url.host?.contains("qq.com") == true || url.host?.contains("qqmusic") == true else { return nil }
+        guard name.count > 4, isQQHost(url) else { return nil }
         let mid = String(name.dropFirst(4).split(separator: ".").first ?? "")
         let body: [String: Any] = [
             "comm": ["ct": 19, "cv": 0, "guid": String(Int.random(in: 1_000_000_000...9_999_999_999)), "tmeAppID": "qqmusic"],
@@ -112,7 +122,7 @@ enum EncryptedAudio {
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-        guard let (data, _) = try? await session.data(for: request),
+        guard let (data, _) = try? await BoundedNetworking.data(session: session, request: request, limit: 1024 * 1024),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let payload = (json["ekey"] as? [String: Any])?["data"] as? [String: Any],
               let items = payload["ekeyinfo"] as? [[String: Any]],
@@ -186,7 +196,7 @@ enum EncryptedAudio {
     /// - QMC streams (`.mflac`/`.mgg`) verify the key against the first 4 KB and decrypt on the fly.
     /// - Qishui fast-start MP4 streams fetch only `ftyp` + `moov`, build the AES-CTR sample table,
     ///   and decrypt on the fly in `RemoteAudioSource` (falling back to whole-file download if non-fast-start).
-    static func prepareForPlayback(_ url: URL) async throws -> URL {
+    static func prepareForPlayback(_ url: URL, headers: [String: String] = [:]) async throws -> URL {
         if let spade = qishuiKey(in: url), !spade.isEmpty {
             _ = try QishuiAudio.key(from: spade)
             let plainURL = remote(url)
@@ -201,10 +211,10 @@ enum EncryptedAudio {
                 return url
             }
             PlaybackDiagnostics.note("    qishui stream probe fell back to whole-file download (\(plainURL.host ?? "?"))")
-            return try await playable(url)
+            return try await playable(url, headers: headers)
         }
         guard key(in: url) != nil || looksEncrypted(remote(url)) else { return url }
-        guard let resolved = try await keyed(url), let ekey = key(in: resolved.url), !ekey.isEmpty else {
+        guard let resolved = try await keyed(url, headers: headers), let ekey = key(in: resolved.url), !ekey.isEmpty else {
             throw Failure.noKey
         }
         let plainURL = remote(resolved.url)
@@ -214,7 +224,7 @@ enum EncryptedAudio {
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: existing.path)
             return existing
         }
-        if let header = await probeQMCStart(plainURL, decryptor: resolved.decryptor) {
+        if let header = await probeQMCStart(plainURL, decryptor: resolved.decryptor, headers: headers) {
             guard AudioContainer.sniff(header) != nil else {
                 PlaybackDiagnostics.note("    qmc stream probe \(plainURL.host ?? "?"): decrypted head=\(AudioContainer.hex(header)) not audio")
                 throw AudioSourceMiss.noStream(String(localized: "解密后仍不是音频文件，密钥可能不对"))
@@ -225,12 +235,13 @@ enum EncryptedAudio {
     }
 
     /// Fetches and decrypts the first 4 KB of a QMC stream for container/format inspection.
-    static func probeQMCStart(_ url: URL, decryptor: QMCDecryptor) async -> Data? {
+    static func probeQMCStart(_ url: URL, decryptor: QMCDecryptor, headers: [String: String] = [:]) async -> Data? {
         var request = URLRequest(url: url, timeoutInterval: 6)
         request.setValue("bytes=0-4095", forHTTPHeaderField: "Range")
         request.setValue(CustomAudioSource.lxUserAgent, forHTTPHeaderField: "User-Agent")
         for (field, value) in downloadHeaders(for: url) { request.setValue(value, forHTTPHeaderField: field) }
-        guard let (data, response) = try? await session.data(for: request),
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
+        guard let (data, response) = try? await BoundedNetworking.data(session: session, request: request, limit: 64 * 1024),
               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
               !data.isEmpty else { return nil }
         return decryptor.decrypt(data, offset: 0)
@@ -239,7 +250,7 @@ enum EncryptedAudio {
     /// A playable address for one a custom source gave: an encrypted file is
     /// downloaded whole and decrypted to a local file (kept for replays);
     /// anything else is returned as it is.
-    static func playable(_ url: URL) async throws -> URL {
+    static func playable(_ url: URL, headers: [String: String] = [:]) async throws -> URL {
         let lock: Lock
         let key: String
         if let ekey = self.key(in: url), !ekey.isEmpty {
@@ -247,7 +258,7 @@ enum EncryptedAudio {
         } else if let spade = qishuiKey(in: url), !spade.isEmpty {
             (lock, key) = (.qishui(try QishuiAudio.key(from: spade)), spade)
         } else if self.key(in: url) != nil || looksEncrypted(remote(url)) {
-            guard let resolved = try await keyed(url), let found = self.key(in: resolved.url), !found.isEmpty else {
+            guard let resolved = try await keyed(url, headers: headers), let found = self.key(in: resolved.url), !found.isEmpty else {
                 throw Failure.noKey
             }
             (lock, key) = (.qmc(resolved.decryptor), found)
@@ -264,7 +275,7 @@ enum EncryptedAudio {
             return existing
         }
         PlaybackDiagnostics.note("    decrypting .\(remote.pathExtension) from \(remote.host ?? "?")")
-        let download = try await downloadWhole(remote)
+        let download = try await downloadWhole(remote, headers: headers)
         defer { try? manager.removeItem(at: download) }
         try Task.checkCancellation()
         let staging = directory.appendingPathComponent(UUID().uuidString)
@@ -301,30 +312,35 @@ enum EncryptedAudio {
     }
 
     static func downloadHeaders(for url: URL) -> [String: String] {
-        guard let host = url.host?.lowercased(), host.contains("qq.com") || host.contains("qqmusic") else { return [:] }
+        guard isQQHost(url) else { return [:] }
         return ["Referer": "https://y.qq.com/", "Origin": "https://y.qq.com"]
     }
 
     /// The whole file, in four parts at once when it is large (a master-tier
     /// FLAC runs to 200 MB), else, or when the server refuses ranges, in one.
-    private static func downloadWhole(_ url: URL) async throws -> URL {
+    private static func downloadWhole(_ url: URL, headers extra: [String: String] = [:]) async throws -> URL {
+        guard NetworkAddressGuard.isPublicHTTP(url) else { throw WholeFileDownload.Failure.status(0) }
         let agent = CustomAudioSource.lxUserAgent
-        let headers = downloadHeaders(for: url)
+        var headers = downloadHeaders(for: url)
+        for (field, value) in extra { headers[field] = value }
         var probe = URLRequest(url: url, timeoutInterval: 8)
         probe.setValue("bytes=0-0", forHTTPHeaderField: "Range")
         probe.setValue(agent, forHTTPHeaderField: "User-Agent")
         for (field, value) in headers { probe.setValue(value, forHTTPHeaderField: field) }
-        if let (_, response) = try? await session.data(for: probe), let http = response as? HTTPURLResponse, http.statusCode == 206,
+        if let (_, response) = try? await BoundedNetworking.data(session: session, request: probe, limit: 64 * 1024), let http = response as? HTTPURLResponse, http.statusCode == 206,
            let size = http.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap({ Int($0) }),
            size >= QishuiAudio.parallelDownloadThreshold,
-           let file = try await QishuiAudio.parallelDownload(url, size: size, session: .shared, agent: agent,
+           size <= 512 * 1024 * 1024,
+           let file = try await QishuiAudio.parallelDownload(url, size: size, session: session, agent: agent,
                                                              followsRedirects: true, headers: headers) {
             return file
         }
         var request = URLRequest(url: url)
         request.setValue(agent, forHTTPHeaderField: "User-Agent")
         for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
-        let (download, response) = try await URLSession.shared.download(for: request)
+        let (download, response) = try await BoundedNetworking.download(
+            session: BoundedNetworking.session(timeout: 30, resourceTimeout: 1800),
+            request: request, limit: 512 * 1024 * 1024)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             try? FileManager.default.removeItem(at: download)
             throw WholeFileDownload.Failure.status(http.statusCode)

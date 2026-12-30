@@ -257,7 +257,7 @@ private struct QueueRow: View {
                         .frame(width: 36, height: 36)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                        Text(track.name)
+                        Text(track.displayTitle)
                             .font(Theme.Typography.caption.weight(.medium))
                             .foregroundStyle(isCurrent ? Theme.accent : .primary)
                             .lineLimit(1)

@@ -158,7 +158,7 @@ enum AMLLLyricsAPI {
             request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
             request.setValue("application/ttml+xml, application/xml;q=0.9, text/xml;q=0.8", forHTTPHeaderField: "Accept")
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await BoundedNetworking.data(session: BoundedNetworking.session(timeout: 10), request: request, limit: 4 * 1024 * 1024)
                 try Task.checkCancellation()
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                       let text = String(data: data, encoding: .utf8), text.contains("<tt") else { continue }
@@ -294,7 +294,7 @@ actor AMLLLyricsIndex {
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
             request.httpShouldHandleCookies = false
             request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
+            guard let (data, response) = try? await BoundedNetworking.data(session: BoundedNetworking.session(timeout: 20), request: request, limit: 16 * 1024 * 1024),
                   let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { continue }
             if let entries = await shared.store(String(decoding: data, as: UTF8.self)) { return entries }
         }

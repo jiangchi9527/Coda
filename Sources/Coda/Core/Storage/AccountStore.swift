@@ -54,6 +54,10 @@ final class AccountStore: ObservableObject {
     private var mutationRevision = 0
     private var pendingLikes = 0
     private var pendingPlatformLikes: [Int: UUID] = [:]
+    /// Serializes like/unlike per song (audit C-02).
+    private var likeChains: [String: (UUID, Task<Bool, Never>)] = [:]
+    /// The active platform's liked set was fetched at least once.
+    private(set) var likedLoaded = false
     private var profileBinding: String?
     private var bootstrapGeneration = 0
     private var playlistSyncTask: Task<Void, Never>?
@@ -91,7 +95,24 @@ final class AccountStore: ObservableObject {
     func provider(for track: Track) -> MusicProvider { track.provider }
 
     func isLoggedIn(on value: MusicProvider) -> Bool {
-        value == provider ? isLoggedIn : AggregateMode.shared.userID(of: value) != nil
+        // A signed-in but disabled platform cannot take write-backs
+        // (audit C-16): it counts as not logged in for routing.
+        guard AggregateMode.shared.isEnabled(value) else { return false }
+        return value == provider ? isLoggedIn : AggregateMode.shared.userID(of: value) != nil
+    }
+
+    /// Whether the platform has an account that is switched off.
+    func isDisabledWithAccount(_ value: MusicProvider) -> Bool {
+        !AggregateMode.shared.isEnabled(value)
+            && (value == provider ? isLoggedIn : AggregateMode.shared.userID(of: value) != nil)
+    }
+
+    /// The account a pending write-back belongs to, per platform.
+    func pendingAccountKey(on value: MusicProvider) -> String? {
+        guard isLoggedIn(on: value) else { return nil }
+        let userID = value == provider ? displayUserID : AggregateMode.shared.userID(of: value)
+        guard let userID, !userID.isEmpty else { return nil }
+        return "\(value.rawValue):\(userID)"
     }
 
     func isSubscribed(playlistID: Int) -> Bool {
@@ -186,6 +207,9 @@ final class AccountStore: ObservableObject {
         async let others: Void = AggregateMode.shared.refresh(force: force)
         await refreshActiveLibrary(force: force)
         await others
+        // Favorites kept locally while signed out (QQ/NetEase) are sent
+        // to the platform account now that a login is in place.
+        await FavoriteActions.flushPendingWriteBacks()
     }
 
     private func refreshActiveLibrary(force: Bool) async {
@@ -205,6 +229,7 @@ final class AccountStore: ObservableObject {
         let likesSettled = mutation == mutationRevision && pendingLikes == 0 && pendingPlatformLikes.isEmpty
         if let fetchedLiked, likesSettled {
             likedTrackIDs = Set(fetchedLiked)
+            likedLoaded = true
             NowPlayingManager.shared.refreshLikeState()
         }
         // A platform without liked songs has nothing to refresh there.
@@ -330,46 +355,85 @@ final class AccountStore: ObservableObject {
         likedTrackIDs.contains(trackID) || AggregateMode.shared.isLiked(trackID)
     }
 
-    func toggleLike(trackID: Int) async {
-        let owner = provider(for: trackID)
-        guard owner == provider else { await AggregateMode.shared.toggleLike(trackID: trackID, on: owner); return }
-        guard provider.supportsFavoriteChanges else { return }
-        guard isLoggedIn else {
-            ToastCenter.shared.show(String(localized: "登录后即可收藏歌曲"))
+    /// Liked on one named platform only (audit C-01/C-13).
+    func isLiked(_ trackID: Int, on value: MusicProvider) -> Bool {
+        value == provider ? likedTrackIDs.contains(trackID)
+            : AggregateMode.shared.likedIDs(of: value).contains(trackID)
+    }
+
+    func likedLoaded(on value: MusicProvider) -> Bool {
+        value == provider ? likedLoaded : AggregateMode.shared.likedLoaded(on: value)
+    }
+
+    /// Toggle on the song's own platform. Callers that know the song
+    /// pass its provider; without one the catalog is consulted and an
+    /// unknown owner is refused rather than guessed as the active
+    /// platform (audit C-01).
+    func toggleLike(trackID: Int, provider owner: MusicProvider? = nil) async {
+        guard let owner = owner ?? PlatformCatalogStore.shared.provider(ofID: trackID) else {
+            ToastCenter.shared.show(String(localized: "无法确认这首歌的来源平台，未发送收藏"))
             return
         }
-        let serialize = provider == .qishui || provider == .qq || provider == .bodian
-        let session = sessionRevision
-        if serialize {
-            guard pendingPlatformLikes[trackID] == nil else { return }
-            pendingPlatformLikes[trackID] = session
+        _ = await setLike(trackID: trackID, liked: !isLiked(trackID, on: owner), on: owner)
+    }
+
+    /// Set semantics serialized per song: the last intent always runs,
+    /// even while an earlier like is still in flight (audit C-02).
+    @discardableResult
+    func setLike(trackID: Int, liked: Bool, on owner: MusicProvider) async -> Bool {
+        let key = "\(owner.rawValue):\(trackID)"
+        let previous = likeChains[key]?.1
+        let task = Task<Bool, Never> { @MainActor in
+            _ = await previous?.value
+            return await self.performSetLike(trackID: trackID, liked: liked, on: owner)
         }
+        let token = UUID()
+        likeChains[key] = (token, task)
+        let result = await task.value
+        if likeChains[key]?.0 == token { likeChains[key] = nil }
+        return result
+    }
+
+    private func performSetLike(trackID: Int, liked: Bool, on owner: MusicProvider) async -> Bool {
+        guard owner == provider else {
+            return await AggregateMode.shared.setLike(trackID: trackID, liked: liked, on: owner)
+        }
+        guard provider.supportsFavoriteChanges else { return false }
+        guard isLoggedIn else {
+            ToastCenter.shared.show(String(localized: "登录后即可收藏歌曲"))
+            return false
+        }
+        if likedTrackIDs.contains(trackID) == liked { return true }
+        let session = sessionRevision
+        pendingPlatformLikes[trackID] = session
         mutationRevision += 1
         pendingLikes += 1
         defer {
-            if serialize, pendingPlatformLikes[trackID] == session { pendingPlatformLikes[trackID] = nil }
+            if pendingPlatformLikes[trackID] == session { pendingPlatformLikes[trackID] = nil }
             pendingLikes -= 1
             mutationRevision += 1
             libraryRefresh.invalidate()
         }
         libraryRefresh.invalidate()
-        let like = !likedTrackIDs.contains(trackID)
-        RunLog.info(.library, "\(like ? "收藏" : "取消收藏") 歌曲 \(trackID)（\(provider.name)）")
+        RunLog.info(.library, "\(liked ? "收藏" : "取消收藏") 歌曲 \(trackID)（\(provider.name)）")
         let scope = offlineScope
         // Optimistic update
-        if like { likedTrackIDs.insert(trackID) } else { likedTrackIDs.remove(trackID) }
+        if liked { likedTrackIDs.insert(trackID) } else { likedTrackIDs.remove(trackID) }
         do {
-            try await MusicLibrary.likeTrack(id: trackID, like: like)
+            try await MusicLibrary.likeTrack(id: trackID, like: liked)
         } catch {
-            guard session == sessionRevision, scope == offlineScope else { return }
-            if like { likedTrackIDs.remove(trackID) } else { likedTrackIDs.insert(trackID) }
-            RunLog.error(.library, "\(like ? "收藏" : "取消收藏") 歌曲 \(trackID) 失败：\(RunLog.describe(error))")
+            guard session == sessionRevision, scope == offlineScope else { return false }
+            if liked { likedTrackIDs.remove(trackID) } else { likedTrackIDs.insert(trackID) }
+            RunLog.error(.library, "\(liked ? "收藏" : "取消收藏") 歌曲 \(trackID) 失败：\(RunLog.describe(error))")
             ToastCenter.shared.show(error.localizedDescription)
+            NowPlayingManager.shared.refreshLikeState()
+            return false
         }
-        guard session == sessionRevision, scope == offlineScope else { return }
+        guard session == sessionRevision, scope == offlineScope else { return false }
         saveSnapshot()
         libraryRevision += 1
         NowPlayingManager.shared.refreshLikeState()
+        return true
     }
 
     /// Ends the session on the platform's side too, unless another device
