@@ -924,7 +924,7 @@ actor AutoMixAudioAnalyzer {
         headers: [String: String] = [:]
     ) async throws -> [Float] {
         let asset = headers.isEmpty || url.isFileURL ? AVURLAsset(url: url)
-            : AVURLAsset(url: url, options: [AVURLAssetHTTPHeaderFieldsKey: headers])
+            : AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let tracks = try await asset.loadTracks(
             withMediaType: .audio
         )

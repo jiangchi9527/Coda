@@ -38,7 +38,7 @@ enum AudioPlaybackFormat {
             // headers the address needs (e.g. Bilibili's Referer) it 403s
             // and the deck falls back to a guessed format.
             let asset = headers.isEmpty ? AVURLAsset(url: url)
-                : AVURLAsset(url: url, options: [AVURLAssetHTTPHeaderFieldsKey: headers])
+                : AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
             guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
                   let description = try? await track.load(.formatDescriptions).first else { return nil }
             // Surround files (QQ Music and KuGou atmos tiers) crash the
