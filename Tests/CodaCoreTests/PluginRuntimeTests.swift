@@ -212,7 +212,9 @@ struct PluginRuntimeTests {
         let parts = language.split(separator: "-").map(String.init)
         try #require(!parts.isEmpty)
         let withoutRegion = parts.count > 1 ? parts.dropLast().joined(separator: "-") : language
-        #expect(try await Self.run("return coda.i18n.text('k');", locales: [withoutRegion: "near", "en": "en"]) == "near")
+        // On an English runner withoutRegion is "en" itself; a literal with both keys would crash.
+        let nearLocales = withoutRegion == "en" ? ["en": "near"] : [withoutRegion: "near", "en": "en"]
+        #expect(try await Self.run("return coda.i18n.text('k');", locales: nearLocales) == "near")
         #expect(try await Self.run("return coda.i18n.text('k');", locales: [parts[0] + "-Zzzz": "related", "fr": "fr"]) == "related")
         #expect(try await Self.run("return coda.i18n.text('k');", locales: ["xx": "other"]) == "k")
     }
