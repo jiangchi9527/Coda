@@ -117,9 +117,9 @@ enum StreamHeaders {
                 guard let url = URL(string: trimmed), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
                       url.host != nil, url.user == nil, url.password == nil else { continue }
                 if canonical == "Origin" {
-                    // A real Origin is scheme://host[:port] only (A-14).
-                    guard (url.path.isEmpty || url.path == "/"), url.query == nil, url.fragment == nil,
-                          let host = url.host else { continue }
+                    // A real Origin is scheme://host[:port] only (A-14):
+                    // normalise away any path/query/fragment a plugin added.
+                    guard let host = url.host else { continue }
                     trimmed = "\(url.scheme!.lowercased())://\(host.lowercased())"
                         + (url.port.map { ":\($0)" } ?? "")
                 } else if url.fragment != nil, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {

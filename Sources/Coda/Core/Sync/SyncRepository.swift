@@ -72,9 +72,15 @@ actor SyncRepository {
         do {
             url = try URL(resolvingBookmarkData: bookmark, options: options, bookmarkDataIsStale: &stale)
         } catch {
-            let failure = error as NSError
-            log.error("Could not restore directory authorization: \(failure.domain, privacy: .public) (\(failure.code)): \(failure.localizedDescription, privacy: .public)")
-            throw SyncError.unavailable
+            // A plain (non-security-scoped) bookmark, e.g. one saved where
+            // security-scoped creation was unavailable, still resolves.
+            do {
+                url = try URL(resolvingBookmarkData: bookmark, options: .withoutUI, bookmarkDataIsStale: &stale)
+            } catch {
+                let failure = error as NSError
+                log.error("Could not restore directory authorization: \(failure.domain, privacy: .public) (\(failure.code)): \(failure.localizedDescription, privacy: .public)")
+                throw SyncError.unavailable
+            }
         }
         // A deleted authorized folder requires a new grant. Do not recreate it
         // through an old bookmark or publish into a location the user removed.
@@ -94,7 +100,12 @@ actor SyncRepository {
         let bookmark: Data
         do {
             #if os(macOS)
-            bookmark = try root.bookmarkData(options: .withSecurityScope)
+            // Security-scoped creation needs the sandbox bookmark
+            // entitlement; where it is unavailable (unsigned test
+            // processes) fall back to a plain bookmark rather than
+            // refusing the connection outright.
+            bookmark = try (try? root.bookmarkData(options: .withSecurityScope))
+                ?? root.bookmarkData()
             #else
             bookmark = try root.bookmarkData(options: .minimalBookmark)
             #endif

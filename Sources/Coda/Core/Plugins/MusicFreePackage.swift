@@ -87,7 +87,7 @@ enum MusicFreePackage {
         if kept.isEmpty {
             return "x" + hashPrefix(platform, length: 8)
         }
-        if lossy {
+        if lossy || kept.count > 48 {
             // Truncate the body first so the disambiguating hash suffix
             // can never be cut off (audit C-16).
             let suffix = "-" + hashPrefix(platform, length: 8)
@@ -205,14 +205,16 @@ enum MusicFreePackage {
     /// An origin safe to persist and sync: no userinfo, query or fragment,
     /// where a pasted token would otherwise live forever (audit B-20).
     static func sanitizedOrigin(_ origin: String) -> String {
-        guard var parts = URLComponents(string: origin), parts.scheme != nil else {
-            return String(origin.prefix(200))
+        guard var parts = URLComponents(string: origin), parts.scheme != nil,
+              parts.host != nil else {
+            return ""
         }
         parts.user = nil
         parts.password = nil
+        parts.path = ""
         parts.query = nil
         parts.fragment = nil
-        return parts.url?.absoluteString ?? String(origin.prefix(200))
+        return parts.url?.absoluteString ?? ""
     }
 
     /// Removes `//` and `/* */` comments while respecting string and

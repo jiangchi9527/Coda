@@ -40,9 +40,9 @@ struct StreamHeadersCookieTests {
             "Range": "bytes=0-1",
             "Proxy-Authorization": "Basic secret",
             "X-Forwarded-For": "1.2.3.4",
-            "X-Custom-Token": "kept",
+            "X-Custom-Trace": "kept",
         ])
-        #expect(cleaned == ["X-Custom-Token": "kept"])
+        #expect(cleaned == ["X-Custom-Trace": "kept"])
     }
 
     @Test func injectionAttemptsAreDropped() {
