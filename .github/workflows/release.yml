@@ -21,6 +21,7 @@ env:
 jobs:
   release:
     runs-on: macos-26-intel
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,6 +36,7 @@ jobs:
       # Personal build: ci.yml only runs on PRs / manual dispatch, so gate
       # the tag release on the same test suite before packaging anything.
       - name: Test
+        timeout-minutes: 90
         run: swift test
 
       - name: Validate Coda release credentials
