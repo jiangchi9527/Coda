@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import CodaCore
 
-@Suite("Download source picker", .timeLimit(.minutes(1)))
+@Suite("Download source picker", .timeLimit(.minutes(1)), .loopbackFixtures)
 @MainActor
 struct DownloadSourceSearchTests {
     private static func script(_ name: String, tokens: [String], address: String?) -> String {

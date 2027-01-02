@@ -122,7 +122,7 @@ struct PlaybackQueuePlanTests {
     }
 }
 
-@Suite("Bounded queue prefetch", .timeLimit(.minutes(1)))
+@Suite("Bounded queue prefetch", .timeLimit(.minutes(1)), .loopbackFixtures)
 @MainActor
 struct QueuePrefetchTests {
     private final class Log: @unchecked Sendable {

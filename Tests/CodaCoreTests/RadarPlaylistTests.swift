@@ -37,7 +37,7 @@ private final class RadarModuleProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-@Suite("Radar playlist source updates", .serialized)
+@Suite("Radar playlist source updates", .serialized, .timeLimit(.minutes(1)))
 @MainActor
 struct RadarPlaylistTests {
     @Test func chartPreviewExpiryPreservesStaleDataAndRetriesFailures() async {
@@ -75,7 +75,7 @@ struct RadarPlaylistTests {
             return ([], [42: 2], [:])
         })
         let older = Task { await model.loadToplistTracks(id: 42) }
-        while first == nil { await Task.yield() }
+        for _ in 0..<10_000 where first == nil { await Task.yield() }
         await model.loadToplistTracks(id: 42, force: true)
         first?.resume(returning: ([], [42: 1], [:]))
         await older.value
@@ -183,7 +183,7 @@ struct RadarPlaylistTests {
                 await withCheckedContinuation { pending = $0 }
             })
             let request = Task { await model.refreshRadarPlaylists(loggedIn: true) }
-            while pending == nil { await Task.yield() }
+            for _ in 0..<10_000 where pending == nil { await Task.yield() }
             await model.refreshRadarPlaylists(loggedIn: false)
             pending?.resume(returning: batch("stale"))
             await request.value

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import CodaCore
 
-@Suite("Shared horizontal pagination")
+@Suite("Shared horizontal pagination", .timeLimit(.minutes(1)))
 @MainActor
 struct HorizontalPaginationTests {
     private struct Item: Identifiable { let id: Int }
@@ -47,7 +47,7 @@ struct HorizontalPaginationTests {
                 try await withCheckedThrowingContinuation { pending = $0 }
             }
         }
-        while pending == nil { await Task.yield() }
+        for _ in 0..<10_000 where pending == nil { await Task.yield() }
         #expect(source.isLoading)
         await source.loadMore { _, _ in
             Issue.record("A second page request started while the first was pending")
@@ -68,7 +68,7 @@ struct HorizontalPaginationTests {
                 try await withCheckedThrowingContinuation { pending = $0 }
             }
         }
-        while pending == nil { await Task.yield() }
+        for _ in 0..<10_000 where pending == nil { await Task.yield() }
         source.replace(items([10, 11]), hasMore: true)
         pending?.resume(returning: .init(items: items([3]), hasMore: false))
         await request.value

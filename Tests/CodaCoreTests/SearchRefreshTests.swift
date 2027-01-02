@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import CodaCore
 
-@Suite("Search refresh safety")
+@Suite("Search refresh safety", .timeLimit(.minutes(1)))
 @MainActor
 struct SearchRefreshTests {
     private func result(id: Int) throws -> SearchPage {
@@ -18,7 +18,7 @@ struct SearchRefreshTests {
             return fresh
         }
         let old = Task { await model.load(tab: .songs) }
-        while pending == nil { await Task.yield() }
+        for _ in 0..<10_000 where pending == nil { await Task.yield() }
         model.setQuery("new")
         await model.load(tab: .songs)
         pending?.resume(returning: try result(id: 1))
@@ -97,7 +97,7 @@ struct SearchRefreshTests {
         model.tab = .songs
         await model.load(tab: .songs)
         let next = Task { await model.loadMoreSongs() }
-        while pending == nil { await Task.yield() }
+        for _ in 0..<10_000 where pending == nil { await Task.yield() }
         #expect(model.isLoadingMoreSongs)
         model.setQuery("new")
         await model.load(tab: .songs)
@@ -173,7 +173,7 @@ struct SearchRefreshTests {
         }
         await model.load(tab: .all)
         let request = Task { await model.loadMoreCards(.albums) }
-        while pending == nil { await Task.yield() }
+        for _ in 0..<10_000 where pending == nil { await Task.yield() }
         #expect(model.horizontalLoading(for: .albums).isLoading)
         model.setQuery("new")
         await model.load(tab: .all)

@@ -5,6 +5,53 @@ import AudioToolbox
 import Foundation
 import Darwin
 
+/// Suites whose fixtures are served from a loopback HTTP server (or whose
+/// scripts answer with loopback stream addresses) run inside this scope so
+/// `NetworkAddressGuard` lets those fixture addresses through. Production
+/// code never sets the task-local.
+struct LoopbackFixtureTrait: TestTrait, TestScoping {
+    /// Exact `host:port` endpoints known up front (script fixtures);
+    /// `TestHTTPServer` registers its own random port when it starts.
+    var endpoints: Set<String> = []
+    func provideScope(for test: Test, testCase: Test.Case?,
+                      performing function: @Sendable () async throws -> Void) async throws {
+        let registry = NetworkAddressGuard.LoopbackFixtureEndpoints(endpoints)
+        try await NetworkAddressGuard.$loopbackFixtureEndpoints.withValue(registry) {
+            try await function()
+        }
+    }
+}
+
+extension Trait where Self == LoopbackFixtureTrait {
+    static var loopbackFixtures: Self { Self() }
+    static func loopbackFixtures(endpoints: Set<String>) -> Self { Self(endpoints: endpoints) }
+}
+
+/// The loopback opt-in is exact-endpoint only and never applies to redirects.
+@Suite("Loopback fixture guard")
+struct LoopbackFixtureGuardTests {
+    @Test func refusesLoopbackByDefault() {
+        for address in ["http://127.0.0.1:9/a", "http://localhost:9/a", "http://[::1]:9/a",
+                        "http://192.168.1.1/a", "https://127.0.0.1:1/a"] {
+            #expect(!NetworkAddressGuard.isPublicHTTP(URL(string: address)!), "\(address)")
+        }
+    }
+    @Test(.loopbackFixtures(endpoints: ["127.0.0.1:9"])) func allowsOnlyTheExactEndpoint() {
+        #expect(NetworkAddressGuard.isPublicHTTP(URL(string: "http://127.0.0.1:9/a")!))
+        // Other port, other loopback spelling, LAN: still refused.
+        for address in ["http://127.0.0.1:10/a", "http://localhost:9/a", "http://[::1]:9/a",
+                        "http://127.0.0.2:9/a", "http://192.168.1.1:9/a"] {
+            #expect(!NetworkAddressGuard.isPublicHTTP(URL(string: address)!), "\(address)")
+        }
+    }
+    @Test(.loopbackFixtures(endpoints: ["127.0.0.1:9"])) func redirectToLoopbackStillRefused() {
+        let from = URL(string: "https://cdn.example.com/a")!
+        #expect(!NetworkAddressGuard.redirectAllowed(from: from, to: URL(string: "http://127.0.0.1:9/a")!))
+        #expect(!NetworkAddressGuard.redirectAllowed(from: from, to: URL(string: "https://127.0.0.1:9/a")!))
+        #expect(NetworkAddressGuard.redirectAllowed(from: from, to: URL(string: "https://cdn2.example.com/a")!))
+    }
+}
+
 // Shared audio fixtures and a local HTTP server for the streaming and cache
 // tests. Fixtures are generated into a temp directory; nothing binary is
 // committed. Kept from the removed macOS engine smoke tests.
@@ -203,6 +250,8 @@ final class TestHTTPServer: @unchecked Sendable {
         }
         listenFD = fd
         port = UInt16(bigEndian: bound.sin_port)
+        // Register this exact endpoint with the fixture scope, if any.
+        NetworkAddressGuard.loopbackFixtureEndpoints?.allow(host: "127.0.0.1", port: Int(port))
 
         let serveData = data
         let serveFD = fd

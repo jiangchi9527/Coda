@@ -4,6 +4,7 @@ import ImageIO
 import MetalKit
 import SwiftUI
 import Testing
+import XCTest
 @testable import CodaCore
 
 @MainActor
@@ -226,9 +227,50 @@ import Testing
         }
     }
 
+    /// Capability probe, not an environment guess: clear a texture to a
+    /// known colour with no shader involved and read it back. The
+    /// virtualised Intel CI GPU returns all-zero even for that clear, which
+    /// proves the environment cannot render — only then are the shader
+    /// *output* assertions skipped. Pipeline compilation assertions in the
+    /// tests below (device, prepared, isAvailable, command completed) run
+    /// before this probe either way.
+    private func requireUsableGPU(_ renderer: ArtworkFlowRenderer) throws {
+        let device = try #require(renderer.device)
+        #expect(renderer.isAvailable)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: 8, height: 8, mipmapped: false)
+        descriptor.usage = [.renderTarget]
+        descriptor.storageMode = .shared
+        let target = try #require(device.makeTexture(descriptor: descriptor))
+        let queue = try #require(device.makeCommandQueue())
+        let command = try #require(queue.makeCommandBuffer())
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)
+        pass.colorAttachments[0].storeAction = .store
+        let encoder = try #require(command.makeRenderCommandEncoder(descriptor: pass))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        #expect(command.status == .completed)
+        var pixels = [UInt8](repeating: 0, count: 8 * 8 * 4)
+        pixels.withUnsafeMutableBytes { bytes in
+            target.getBytes(bytes.baseAddress!, bytesPerRow: 8 * 4,
+                            from: MTLRegionMake2D(0, 0, 8, 8), mipmapLevel: 0)
+        }
+        if pixels.allSatisfy({ $0 == 0 }) {
+            throw XCTSkip("GPU returns all-zero even for a plain clear-colour pass "
+                + "(virtualised CI GPU); shader output assertions need a real GPU")
+        }
+        // bgra8: red clear reads back as B=0 G=0 R=255 A=255.
+        #expect(pixels[2] == 255 && pixels[3] == 255)
+    }
+
     @Test func blurredTextureKeepsPrecisionAndOutputDitherIsStable() async throws {
         let renderer = await ArtworkFlowRenderer.prepared()
         let device = try #require(renderer.device)
+        try requireUsableGPU(renderer)
         let context = try #require(CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -269,6 +311,7 @@ import Testing
         let renderer = await ArtworkFlowRenderer.prepared()
         #expect(!renderer.preparedOnMainThread)
         #expect(renderer.isAvailable)
+        try requireUsableGPU(renderer)
         let device = try #require(renderer.device)
         let ctx = try #require(CGContext(data: nil, width: 128, height: 128, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import CodaCore
 
-@Suite("Aggregated search")
+@Suite("Aggregated search", .timeLimit(.minutes(1)))
 @MainActor
 struct AggregateSearchTests {
     private struct Offline: Error {}
@@ -163,7 +163,8 @@ struct AggregateSearchTests {
             await model.load(tab: .all)
             let first = model.songs.map(\.id)
             #expect(first.count == 28)
-            while model.hasMoreSongs { await model.loadMoreSongs() }
+            for _ in 0..<100 where model.hasMoreSongs { await model.loadMoreSongs() }
+            #expect(!model.hasMoreSongs)
             #expect(Array(model.songs.map(\.id).prefix(28)) == first)
             #expect(Set(model.songs.map(\.id)).count == 70)
         }

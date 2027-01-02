@@ -208,11 +208,18 @@ final class PluginWebPage: NSObject, PluginPage, Identifiable, WKNavigationDeleg
         var total = 0
         for (rawName, rawValue) in headers {
             let name = rawName.trimmingCharacters(in: .whitespaces).lowercased()
+            // Reserved and browser-owned headers are dropped, not fatal:
+            // the page may echo them, they just never reach the wire.
+            if reserved.contains(name) || name.hasPrefix("sec-") { continue }
+            // Credentials never ride to a different host than the page's own,
+            // even a named fetch host (redirects are not followed at all).
+            if name == "authorization" || name == "proxy-authorization",
+               host != page.url.host?.lowercased() { continue }
             guard let value = rawValue as? String, value.count <= 4096,
                   !value.contains("\r"), !value.contains("\n"),
                   !name.isEmpty, name.count <= 128,
-                  name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "!#$%&'*+-.^_`|~".contains($0)) }),
-                  !reserved.contains(name), !name.hasPrefix("sec-") else { return nil }
+                  name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "!#$%&'*+-.^_`|~".contains($0)) })
+            else { return nil }
             total += name.utf8.count + value.utf8.count
             guard total <= 32 * 1024 else { return nil }
             request.setValue(value, forHTTPHeaderField: name)
@@ -225,7 +232,8 @@ final class PluginWebPage: NSObject, PluginPage, Identifiable, WKNavigationDeleg
             guard agent.count <= 512, !agent.contains("\r"), !agent.contains("\n") else { return nil }
             request.setValue(agent, forHTTPHeaderField: "User-Agent")
         }
-        let origin = "\(page.url.scheme ?? "https")://\(page.url.host ?? "")"
+        let origin = "\(page.url.scheme?.lowercased() ?? "https")://\(page.url.host?.lowercased() ?? "")"
+            + (page.url.port.map { $0 == 443 ? "" : ":\($0)" } ?? "")
         request.setValue(origin, forHTTPHeaderField: "Origin")
         request.setValue(origin + "/", forHTTPHeaderField: "Referer")
         return request

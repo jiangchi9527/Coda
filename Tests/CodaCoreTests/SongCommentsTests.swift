@@ -77,7 +77,7 @@ struct SongCommentsTests {
             return latest
         }
         let loading = Task { await store.reload() }
-        while pending == nil { await Task.yield() }
+        for _ in 0..<10_000 where pending == nil { await Task.yield() }
         await store.select(.latest)
         pending?.resume(returning: hot)
         await loading.value
@@ -144,7 +144,7 @@ struct SongCommentsTests {
         }
         await store.reload()
         let refresh = Task { await store.reload() }
-        while pending == nil { await Task.yield() }
+        for _ in 0..<10_000 where pending == nil { await Task.yield() }
         #expect(store.isLoading && store.comments.map(\.id) == [1, 2])
         refresh.cancel()
         pending?.resume(returning: next)

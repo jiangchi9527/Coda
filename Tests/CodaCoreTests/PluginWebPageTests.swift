@@ -26,6 +26,33 @@ struct PluginWebPageTests {
         #expect(make("https://api.example.com/", method: "DELETE") == nil)
     }
 
+    @Test func reservedHeaderVariantsAreDroppedAndAuthorizationStaysHome() throws {
+        // Case / whitespace / duplicate spellings of reserved headers.
+        let sent = try #require(PluginWebPage.fetchRequest(
+            ["url": "https://api.example.com/v", "method": "GET",
+             "headers": [" Cookie ": "a=1", "COOKIE": "b=2", "\tHost": "evil.com",
+                         "ORIGIN": "https://evil.com", " referer": "https://evil.com/",
+                         "Sec-Fetch-Site": "same-origin", "Authorization": "Bearer secret",
+                         "X-Test": "1"]],
+            page: Self.request))
+        #expect(sent.value(forHTTPHeaderField: "Cookie") == nil)
+        #expect(sent.value(forHTTPHeaderField: "Host") == nil)
+        #expect(sent.value(forHTTPHeaderField: "Sec-Fetch-Site") == nil)
+        // api.example.com is a named fetch host but not the page's host:
+        // Authorization is stripped, Origin/Referer are the host's own.
+        #expect(sent.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(sent.value(forHTTPHeaderField: "Origin") == "https://example.com")
+        #expect(sent.value(forHTTPHeaderField: "Referer") == "https://example.com/")
+        #expect(sent.value(forHTTPHeaderField: "X-Test") == "1")
+        // Same host as the page: Authorization may pass.
+        let home = PluginPageRequest(url: URL(string: "https://api.example.com/")!,
+                                     userAgent: nil, fetchHosts: ["api.example.com"])
+        let same = try #require(PluginWebPage.fetchRequest(
+            ["url": "https://api.example.com/v", "method": "GET",
+             "headers": ["Authorization": "Bearer secret"]], page: home))
+        #expect(same.value(forHTTPHeaderField: "Authorization") == "Bearer secret")
+    }
+
     @Test func cookiesMatchDomainPathAndExpiry() throws {
         func cookie(_ name: String, _ domain: String, path: String = "/", expires: Date? = nil) throws -> HTTPCookie {
             var properties: [HTTPCookiePropertyKey: Any] = [.name: name, .value: "1", .domain: domain, .path: path]
@@ -74,7 +101,7 @@ struct PluginWebPageTests {
     }
 
     /// A plugin offers the ways to sign in that it implements, and its page goes over the sign-in page.
-    @Test func signInOffersWhatThePluginImplements() async throws {
+    @Test(.timeLimit(.minutes(1))) func signInOffersWhatThePluginImplements() async throws {
         PluginInterface.shared.install()
         let script = """
         module.exports.activate = function (coda) {
@@ -82,7 +109,7 @@ struct PluginWebPageTests {
             sendSmsCode: (r) => ({ resendSeconds: r.phone === '13800000000' && r.countryCode === '86' ? 30 : 0 }),
             smsLogin: (r) => ({ credentials: { userid: r.code }, nickname: 'N' }),
             webLogin: async () => {
-              const r = await coda.ui.openWebSession({ url: 'https://localhost/', finish: { button: 'Done' } });
+              const r = await coda.ui.openWebSession({ url: 'https://example.com/', finish: { button: 'Done' } });
               return { credentials: { userid: r.url } };
             },
           } } });
@@ -102,16 +129,18 @@ struct PluginWebPageTests {
         #expect(confirmed.nickname == "N")
 
         let signIn = Task { try await login.signInOnWeb() }
-        while login.verification == nil { try await Task.sleep(for: .milliseconds(20)) }
+        for _ in 0..<500 where login.verification == nil { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(login.verification != nil)
         let session = try #require(PluginInterface.shared.webSession)
         #expect(session.isOverSignIn)
-        session.complete(at: "https://localhost/back?code=1")
-        #expect(try await signIn.value.credentials["userid"] == "https://localhost/back?code=1")
+        session.complete(at: "https://example.com/back?code=1")
+        #expect(try await signIn.value.credentials["userid"] == "https://example.com/back?code=1")
         #expect(login.verification == nil)
 
         // Leaving the sign-in page closes the platform's page too.
         let left = Task { try await login.signInOnWeb() }
-        while login.verification == nil { try await Task.sleep(for: .milliseconds(20)) }
+        for _ in 0..<500 where login.verification == nil { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(login.verification != nil)
         login.cancel()
         await #expect(throws: (any Error).self) { try await left.value }
         #expect(PluginInterface.shared.webSession == nil)

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import CodaCore
 
-@Suite("Custom source tests")
+@Suite("Custom source tests", .timeLimit(.minutes(2)), .loopbackFixtures(endpoints: ["127.0.0.1:1"]))
 struct CustomSourceTests {
     /// A self-contained script: no network, but it exercises init, the request
     /// event, timers and the crypto/buffer helpers.

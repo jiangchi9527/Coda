@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import CodaCore
 
-@Suite("Homepage discovery shelves")
+@Suite("Homepage discovery shelves", .timeLimit(.minutes(1)))
 @MainActor
 struct HomeDiscoveryTests {
     private func track(_ id: Int) throws -> Track {
@@ -53,7 +53,7 @@ struct HomeDiscoveryTests {
                 fetchPlaylists: { _ in try await withCheckedThrowingContinuation { pending = $0 } },
                 fetchSongs: { _ in [song] })
             let loading = Task { await model.load(loggedIn: false) }
-            while pending == nil { await Task.yield() }
+            for _ in 0..<10_000 where pending == nil { await Task.yield() }
             if case .songs(let tracks) = model.contents[.trending] {
                 #expect(tracks.map(\.id) == [12])
             } else { Issue.record("A slow fallback hid a completed server shelf") }
@@ -82,7 +82,7 @@ struct HomeDiscoveryTests {
                     return [song]
                 }, availableSlots: { MusicProvider.netease.homeDiscoverySlots })
             let loading = Task { await model.load(loggedIn: false) }
-            while pending == nil || completed.count < 3 { await Task.yield() }
+            for _ in 0..<10_000 where pending == nil || completed.count < 3 { await Task.yield() }
             #expect(model.loadingSlots == [.regional])
             #expect(model.contents[.regional] == nil)
             #expect(model.contents[.trending] != nil)
@@ -107,7 +107,7 @@ struct HomeDiscoveryTests {
                 return Dictionary(uniqueKeysWithValues: MusicProvider.netease.homeDiscoverySlots.map { ($0, .songs([newerSong])) })
             }, fetchPlaylists: { _ in [] }, fetchSongs: { _ in [] })
             let older = Task { await model.load(loggedIn: false) }
-            while first == nil { await Task.yield() }
+            for _ in 0..<10_000 where first == nil { await Task.yield() }
             await model.load(loggedIn: false, force: true)
             first?.resume(returning: [.trending: .songs([olderSong])])
             await older.value

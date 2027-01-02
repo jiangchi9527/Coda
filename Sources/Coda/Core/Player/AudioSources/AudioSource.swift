@@ -153,12 +153,38 @@ enum StreamHeaders {
 /// *resolves* to a private address (DNS rebinding) cannot be seen at this
 /// layer and stays a documented residual risk.
 enum NetworkAddressGuard {
+    #if DEBUG
+    /// Exact loopback endpoints (`host:port`) a test fixture registered.
+    /// DEBUG-only: release builds have no opt-in at all, and plugin JS has
+    /// no bridge to this. Default is nil = refuse every private address.
+    final class LoopbackFixtureEndpoints: @unchecked Sendable {
+        private let lock = NSLock()
+        private var endpoints: Set<String>
+        init(_ endpoints: Set<String> = []) { self.endpoints = endpoints }
+        func allow(host: String, port: Int) {
+            lock.lock(); endpoints.insert("\(host.lowercased()):\(port)"); lock.unlock()
+        }
+        func allows(host: String, port: Int) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return endpoints.contains("\(host.lowercased()):\(port)")
+        }
+    }
+    @TaskLocal static var loopbackFixtureEndpoints: LoopbackFixtureEndpoints?
+    #endif
+
     /// http/https, a real host, no userinfo, and not a private address.
     static func isPublicHTTP(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return false }
+        #if DEBUG
+        if let endpoints = loopbackFixtureEndpoints,
+           endpoints.allows(host: host, port: url.port ?? (scheme == "https" ? 443 : 80)) {
+            return true
+        }
+        #endif
         return !isPrivateHost(host)
     }
+
 
     static func isPrivateHost(_ rawHost: String) -> Bool {
         var host = rawHost.lowercased()
@@ -240,7 +266,9 @@ enum NetworkAddressGuard {
     /// A redirect the host may follow for plugin-chosen addresses: public
     /// http(s), and never an https→http downgrade carrying headers.
     static func redirectAllowed(from: URL?, to: URL) -> Bool {
-        guard isPublicHTTP(to) else { return false }
+        // A redirect to a private/loopback address is refused even when a
+        // test fixture registered that exact endpoint for direct fetches.
+        guard let host = to.host, !isPrivateHost(host), isPublicHTTP(to) else { return false }
         if from?.scheme?.lowercased() == "https", to.scheme?.lowercased() == "http" { return false }
         return true
     }
